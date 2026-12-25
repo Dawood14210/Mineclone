@@ -10,6 +10,7 @@
 #include "block.hpp"
 #include "chunk.hpp"
 #include "chunk_mesher.hpp"
+#include "clouds.hpp"
 #include "chunk_snapshot.hpp"
 #include "day_cycle.hpp"
 #include "editing.hpp"
@@ -623,4 +624,97 @@ TEST_CASE("sort_transparent_faces covers real mesher output (P2)") {
     for (const int count : seen) {
         CHECK(count == 1);
     }
+}
+
+TEST_CASE("Cloud pattern is deterministic, seeded, partial, and drifts (P2)") {
+    const auto covered_count = [](std::uint32_t seed, float drift) {
+        int covered = 0;
+        for (int z = -32; z < 32; ++z) {
+            for (int x = -32; x < 32; ++x) {
+                if (is_cloud_cell(seed, x, z, drift)) {
+                    ++covered;
+                }
+            }
+        }
+        return covered;
+    };
+
+    const int covered = covered_count(1337, 0.0f);
+    CHECK(covered == covered_count(1337, 0.0f));  // deterministic
+    // Partial coverage: clouds exist but most of the sky is clear.
+    CHECK(covered > 4096 * 5 / 100);
+    CHECK(covered < 4096 * 45 / 100);
+
+    // A different seed changes the pattern somewhere in the region.
+    bool seed_differs = false;
+    // Drift slides the pattern: some cell flips coverage.
+    bool drift_differs = false;
+    for (int z = -32; z < 32 && !(seed_differs && drift_differs); ++z) {
+        for (int x = -32; x < 32; ++x) {
+            seed_differs = seed_differs ||
+                           (is_cloud_cell(1337, x, z, 0.0f) !=
+                            is_cloud_cell(42, x, z, 0.0f));
+            drift_differs = drift_differs ||
+                            (is_cloud_cell(1337, x, z, 0.0f) !=
+                             is_cloud_cell(1337, x, z, 13.25f));
+        }
+    }
+    CHECK(seed_differs);
+    CHECK(drift_differs);
+}
+
+TEST_CASE("Cloud triangles are outward boxes with merged runs (P2)") {
+    const std::vector<CloudVertex> triangles = build_cloud_triangles(1337, 0, 0, 0.0f);
+    REQUIRE(!triangles.empty());
+    CHECK(triangles.size() % 36u == 0u);  // 6 faces x 6 verts per box
+
+    // Every vertex sits on the layer slab, untextured grey, cloud alpha.
+    for (const CloudVertex& v : triangles) {
+        CHECK(v.y >= kCloudBottomY - 0.001f);
+        CHECK(v.y <= kCloudBottomY + kCloudThickness + 0.001f);
+        CHECK(v.a == kCloudAlpha);
+        CHECK(v.r == v.g);
+        CHECK(v.g == v.b);
+    }
+
+    // Every triangle's geometric normal is axis-aligned, and all six
+    // outward directions occur (winding faces away from the box).
+    bool seen[6] = {};
+    for (std::size_t i = 0; i + 2u < triangles.size(); i += 3u) {
+        const CloudVertex& a = triangles[i];
+        const Vec3 ab{triangles[i + 1u].x - a.x, triangles[i + 1u].y - a.y,
+                      triangles[i + 1u].z - a.z};
+        const Vec3 ac{triangles[i + 2u].x - a.x, triangles[i + 2u].y - a.y,
+                      triangles[i + 2u].z - a.z};
+        const Vec3 n = normalized(cross(ab, ac));
+        const float comps[3] = {n.x, n.y, n.z};
+        int axis = 0;
+        for (int k = 1; k < 3; ++k) {
+            if (std::fabs(comps[k]) > std::fabs(comps[axis])) {
+                axis = k;
+            }
+        }
+        CHECK(is_near(std::fabs(comps[axis]), 1.0f, 0.01f));
+        seen[axis * 2 + (comps[axis] < 0.0f ? 1 : 0)] = true;
+    }
+    for (const bool direction_seen : seen) {
+        CHECK(direction_seen);
+    }
+
+    // Runs merged: fewer boxes than covered cells over the same region.
+    std::size_t covered_cells = 0;
+    for (int z = -kCloudRadiusCells; z <= kCloudRadiusCells; ++z) {
+        for (int x = -kCloudRadiusCells; x <= kCloudRadiusCells; ++x) {
+            if (is_cloud_cell(1337, x, z, 0.0f)) {
+                ++covered_cells;
+            }
+        }
+    }
+    CHECK(triangles.size() / 36u < covered_cells);
+
+    // Deterministic rebuild: identical input, identical output.
+    const std::vector<CloudVertex> again = build_cloud_triangles(1337, 0, 0, 0.0f);
+    REQUIRE(again.size() == triangles.size());
+    CHECK(again.front().x == triangles.front().x);
+    CHECK(again.back().z == triangles.back().z);
 }
