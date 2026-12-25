@@ -31,7 +31,9 @@
 // block is wireframe-highlighted and the crosshair marks screen centre),
 // 1-9 or mouse wheel picks the block to place from the 9-slot hotbar,
 // E opens the inventory to assign any block to the selected slot,
-// Esc pauses, Esc on the title menu (or the window close button) quits.
+// F toggles creative flight (Space up / Left Ctrl down while flying,
+// Shift boosts), Esc pauses, Esc on the title menu (or the window
+// close button) quits.
 // (The M0-M2 free-fly camera is retired for now; creative flight is a
 // P2 feature.)
 
@@ -132,6 +134,8 @@ enum class PauseAction { None, Resume, Save, SaveAndTitle };
     input.right = IsKeyDown(KEY_D);
     input.jump = IsKeyDown(KEY_SPACE);
     input.sprint = IsKeyDown(KEY_LEFT_SHIFT);
+    input.up = IsKeyDown(KEY_SPACE);  // flight ascent (P2)
+    input.down = IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL);
     return input;
 }
 
@@ -744,6 +748,9 @@ int main() {
                         }
                     }
                 }
+                if (IsKeyPressed(KEY_F)) {
+                    session->player.set_flying(!session->player.flying());
+                }
                 if (IsKeyPressed(KEY_E)) {
                     inventory_open = true;
                     EnableCursor();
@@ -795,11 +802,15 @@ int main() {
                           session->renderer.total_faces(),
                           session->streamer.inflight_count(),
                           session->streamer.edited_chunk_count());
+            const char* move_state =
+                session->player.flying()
+                    ? "flying"
+                    : (session->player.on_ground() ? "grounded" : "airborne");
             char player_text[192];
             std::snprintf(player_text, sizeof(player_text),
                           "Pos %.1f %.1f %.1f  %s  speed %.1f%s", pos.x, pos.y, pos.z,
-                          session->player.on_ground() ? "grounded" : "airborne",
-                          speed, session->unsaved_edits ? "  *unsaved" : "");
+                          move_state, speed,
+                          session->unsaved_edits ? "  *unsaved" : "");
             DrawText(fps.format().c_str(), 12, 12, 20, kTextColor);
             DrawText(stats_text, 12, 36, 16, kTextColor);
             DrawText(player_text, 12, 60, 16, kTextColor);
@@ -854,7 +865,7 @@ int main() {
             }
 
             DrawText("Cubestead (M6) - WASD walk, Space jump, Shift sprint, "
-                     "LMB break, RMB place, 1-9/wheel block, E inventory, Esc pause",
+                     "LMB break, RMB place, 1-9/wheel block, E inventory, F fly, Esc pause",
                      12, window.height() - 28, 16, kTextColor);
         } else if (state == AppState::Playing) {
             // Inventory open (P2): pick a block for the selected slot.
