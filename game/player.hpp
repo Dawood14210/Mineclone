@@ -17,6 +17,13 @@
 // World::block_at_world in world coordinates, so chunk borders are handled
 // exactly like anywhere else.
 //
+// Render interpolation (P2): step() records the pre-step state, and
+// render_pose(alpha) blends between it and the current state so the
+// camera moves smoothly at any refresh rate instead of jumping at
+// 60 Hz physics ticks. Mouse rotation is applied before stepping, so
+// the look direction tracks input with no extra lag; only translation
+// (and, across a wrap, yaw via the shortest arc) is blended.
+//
 // Swimming (P2): when the box overlaps any water, gravity softens to a
 // slow sink, horizontal speed drops, and holding jump swims upward
 // (strong enough to climb out onto a 1-block shore). Creative flight
@@ -99,6 +106,23 @@ public:
         return engine::Vec3{position_.x, position_.y + kEyeHeight, position_.z};
     }
 
+    // Interpolated camera pose for rendering (P2): eye blended between
+    // the previous and current physics states by `alpha` (0 = state
+    // before the last step, 1 = current; clamped to [0, 1]), look
+    // vectors derived from the blended yaw/pitch.
+    struct RenderPose {
+        engine::Vec3 eye{};
+        engine::Vec3 forward{};
+        engine::Vec3 right{};
+        engine::Vec3 up{};
+    };
+    [[nodiscard]] RenderPose render_pose(float alpha) const noexcept;
+
+    // Collapses the interpolation bracket (previous := current) so the
+    // next render_pose cannot swoop across a teleport, respawn, or a
+    // pause/title gap where no physics ran.
+    void snap_render_state() noexcept;
+
     // World-space AABB of the player box.
     [[nodiscard]] engine::Vec3 bounds_min() const noexcept {
         return engine::Vec3{position_.x - kHalfWidth, position_.y,
@@ -119,6 +143,10 @@ private:
     engine::Vec3 position_{};
     engine::Vec3 velocity_{};
     engine::FreeCamera look_;
+    // Interpolation bracket: state as of the start of the last step().
+    engine::Vec3 prev_position_{};
+    float prev_yaw_degrees_ = 0.0f;
+    float prev_pitch_degrees_ = 0.0f;
     bool on_ground_ = false;
     bool flying_ = false;
     bool in_water_ = false;

@@ -75,7 +75,34 @@ template <typename Matches>
 Player::Player(Vec3 feet_position, float yaw_degrees, float pitch_degrees)
     : position_(feet_position),
       look_(Vec3{feet_position.x, feet_position.y + kEyeHeight, feet_position.z},
-            yaw_degrees, pitch_degrees) {}
+            yaw_degrees, pitch_degrees) {
+    snap_render_state();  // bracket starts collapsed at the spawn pose
+}
+
+void Player::snap_render_state() noexcept {
+    prev_position_ = position_;
+    prev_yaw_degrees_ = look_.yaw_degrees();
+    prev_pitch_degrees_ = look_.pitch_degrees();
+}
+
+Player::RenderPose Player::render_pose(float alpha) const noexcept {
+    const float a = std::clamp(alpha, 0.0f, 1.0f);
+    const Vec3 feet = prev_position_ + (position_ - prev_position_) * a;
+
+    // Shortest-arc yaw blend (both yaws are wrapped to [-180, 180), so
+    // the difference lies in (-360, 360) and +540 keeps fmod positive).
+    const float yaw_delta =
+        std::fmod(look_.yaw_degrees() - prev_yaw_degrees_ + 540.0f, 360.0f) -
+        180.0f;
+    const float yaw = prev_yaw_degrees_ + yaw_delta * a;
+    const float pitch = prev_pitch_degrees_ +
+                        (look_.pitch_degrees() - prev_pitch_degrees_) * a;
+
+    const engine::FreeCamera camera(
+        Vec3{feet.x, feet.y + kEyeHeight, feet.z}, yaw, pitch);
+    return RenderPose{camera.position(), camera.forward(), camera.right(),
+                      camera.up()};
+}
 
 void Player::set_flying(bool flying) noexcept {
     if (flying == flying_) {
@@ -92,12 +119,18 @@ void Player::set_position(Vec3 feet_position) noexcept {
     on_ground_ = false;
     in_water_ = false;
     look_.set_position(eye_position());
+    snap_render_state();  // a teleport opens no interpolation bracket
 }
 
 void Player::step(float dt, const PlayerInput& input, const World& world) {
     if (!(dt > 0.0f) || !std::isfinite(dt)) {
         return;
     }
+
+    // Bracket for render interpolation: remember where this step starts.
+    prev_position_ = position_;
+    prev_yaw_degrees_ = look_.yaw_degrees();
+    prev_pitch_degrees_ = look_.pitch_degrees();
 
     // Water check at the pre-move position (flight overrides swimming).
     in_water_ = !flying_ && overlaps_water(world, bounds_min(), bounds_max());

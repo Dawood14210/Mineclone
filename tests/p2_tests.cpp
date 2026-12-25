@@ -496,3 +496,68 @@ TEST_CASE("Light-affecting edits invalidate a 5x5 neighbourhood (P2)") {
     CHECK(affected_chunks(8, 8).size() == 1u);
     CHECK(affected_chunks(0, 8).size() == 2u);
 }
+
+TEST_CASE("Render pose interpolates between physics steps (P2)") {
+    World world = make_flight_world();
+    Player player(Vec3{8.5f, 15.0f, 8.5f});
+    player.set_flying(true);
+
+    // Before any step the bracket is collapsed: every alpha is the eye.
+    const Player::RenderPose initial = player.render_pose(0.0f);
+    CHECK(is_near(initial.eye.x, 8.5f));
+    CHECK(is_near(initial.eye.y, 15.0f + Player::kEyeHeight));
+    CHECK(is_near(player.render_pose(0.7f).eye.z, initial.eye.z));
+
+    PlayerInput forward{};
+    forward.forward = true;  // yaw 0 -> -Z at fly speed
+    run_steps(player, world, forward, 30);
+
+    const Player::RenderPose at_prev = player.render_pose(0.0f);
+    const Player::RenderPose at_curr = player.render_pose(1.0f);
+    const Player::RenderPose at_mid = player.render_pose(0.5f);
+
+    // alpha 1 is exactly the live eye position.
+    CHECK(is_near(at_curr.eye.x, player.eye_position().x));
+    CHECK(is_near(at_curr.eye.y, player.eye_position().y));
+    CHECK(is_near(at_curr.eye.z, player.eye_position().z));
+    // The bracket spans exactly one step of travel at fly speed.
+    CHECK(at_prev.eye.z > at_curr.eye.z);  // moving -Z: prev is behind
+    CHECK(is_near(at_prev.eye.z - at_curr.eye.z,
+                  Player::kFlySpeed * Player::kFixedStep, 0.01f));
+    // Midpoint is the average of the bracket ends.
+    CHECK(is_near(at_mid.eye.z, (at_prev.eye.z + at_curr.eye.z) * 0.5f));
+    CHECK(is_near(at_mid.eye.y, at_curr.eye.y));
+    // Out-of-range alphas clamp to the bracket ends.
+    CHECK(is_near(player.render_pose(2.0f).eye.z, at_curr.eye.z));
+    CHECK(is_near(player.render_pose(-1.0f).eye.z, at_prev.eye.z));
+    // Look direction tracks the current yaw/pitch (mouse is pre-step).
+    CHECK(is_near(at_mid.forward.x, player.forward().x));
+    CHECK(is_near(at_mid.forward.y, player.forward().y));
+    CHECK(is_near(at_mid.forward.z, player.forward().z));
+}
+
+TEST_CASE("Teleport and snap collapse the interpolation bracket (P2)") {
+    World world = make_flight_world();
+    Player player(Vec3{8.5f, 15.0f, 8.5f});
+    player.set_flying(true);
+    PlayerInput forward{};
+    forward.forward = true;
+    run_steps(player, world, forward, 30);
+
+    // Teleport: even alpha 0 renders the new spot (no swoop backwards).
+    player.set_position(Vec3{2.5f, 20.0f, 2.5f});
+    const Player::RenderPose teleported = player.render_pose(0.0f);
+    CHECK(is_near(teleported.eye.x, 2.5f));
+    CHECK(is_near(teleported.eye.y, 20.0f + Player::kEyeHeight));
+    CHECK(is_near(teleported.eye.z, 2.5f));
+
+    // Steps reopen the bracket; an explicit snap collapses it again.
+    run_steps(player, world, forward, 10);
+    CHECK(player.render_pose(0.0f).eye.z >
+          player.eye_position().z);  // bracket open (moving -Z)
+    player.snap_render_state();
+    CHECK(is_near(player.render_pose(0.0f).eye.z,
+                  player.eye_position().z));
+    CHECK(is_near(player.render_pose(0.25f).eye.z,
+                  player.eye_position().z));
+}
