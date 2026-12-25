@@ -30,11 +30,13 @@
 // Left Click break / Right Click place (within 6 blocks; the targeted
 // block is wireframe-highlighted and the crosshair marks screen centre),
 // 1-9 or mouse wheel picks the block to place from the 9-slot hotbar,
+// E opens the inventory to assign any block to the selected slot,
 // Esc pauses, Esc on the title menu (or the window close button) quits.
 // (The M0-M2 free-fly camera is retired for now; creative flight is a
 // P2 feature.)
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cmath>
 #include <cstdint>
@@ -76,6 +78,8 @@ using cubestead::game::ChunkCoord;
 using cubestead::game::ChunkStreamer;
 using cubestead::game::GameSettings;
 using cubestead::game::Hotbar;
+using cubestead::game::BlockType;
+using cubestead::game::default_hotbar_slots;
 using cubestead::game::Player;
 using cubestead::game::PlayerInput;
 using cubestead::game::SaveData;
@@ -216,6 +220,7 @@ Session::Session(int seed_value, const std::optional<SaveData>& load_data,
     if (load_data) {
         world_name = load_data->world_name;
         streamer.set_edited_chunks(load_data->edited_chunks);
+        hotbar.set_slots(load_data->hotbar_slots);
         hotbar.select(load_data->hotbar_index);
     }
     player.set_fov_degrees(settings.fov_degrees);
@@ -511,6 +516,51 @@ void handle_field_input(TextField focused, std::string& name_text,
     return action;
 }
 
+// Inventory overlay (P2): a 3x3 grid of every placeable block. Returns the
+// clicked block type, or std::nullopt when no tile was clicked this frame.
+[[nodiscard]] std::optional<BlockType> draw_inventory_ui(
+    int width, int height, std::size_t selected_slot) {
+    DrawRectangle(0, 0, width, height, Color{0, 0, 0, 130});
+
+    constexpr int kTileWidth = 132;
+    constexpr int kTileHeight = 60;
+    constexpr int kGap = 10;
+    constexpr int kPanelPadding = 28;
+    const int grid_width = 3 * kTileWidth + 2 * kGap;
+    const int panel_width = grid_width + 2 * kPanelPadding;
+    const int panel_height =
+        24 + 30 + 3 * kTileHeight + 2 * kGap + 16 + 22;
+    const int panel_x = (width - panel_width) / 2;
+    const int panel_y = (height - panel_height) / 2;
+    draw_panel(Rectangle{static_cast<float>(panel_x), static_cast<float>(panel_y),
+                         static_cast<float>(panel_width),
+                         static_cast<float>(panel_height)});
+
+    char heading[64];
+    std::snprintf(heading, sizeof(heading), "Inventory - block for slot %zu",
+                  selected_slot + 1);
+    DrawText(heading, panel_x + kPanelPadding, panel_y + 22, 24, kTextColor);
+
+    std::optional<BlockType> picked;
+    const std::array<BlockType, kHotbarSlotCount> blocks = default_hotbar_slots();
+    const int grid_y = panel_y + 24 + 30;
+    for (std::size_t i = 0; i < kHotbarSlotCount; ++i) {
+        const int col = static_cast<int>(i % 3u);
+        const int row = static_cast<int>(i / 3u);
+        const Rectangle rect{
+            static_cast<float>(panel_x + kPanelPadding + col * (kTileWidth + kGap)),
+            static_cast<float>(grid_y + row * (kTileHeight + kGap)),
+            static_cast<float>(kTileWidth), static_cast<float>(kTileHeight)};
+        if (draw_button(block_name(blocks[i]), rect, 20)) {
+            picked = blocks[i];
+        }
+    }
+
+    DrawText("E / Esc to close", panel_x + kPanelPadding,
+             panel_y + panel_height - 24, 16, kDimTextColor);
+    return picked;
+}
+
 }  // namespace
 
 int main() {
@@ -546,6 +596,7 @@ int main() {
     float physics_accumulator = 0.0f;
     Vec3 last_feet{};           // for footstep distance tracking
     float step_distance = 0.0f;
+    bool inventory_open = false;  // E-key inventory overlay (P2)
     std::optional<RaycastHit> current_target;
     std::string feedback_text;
     bool quit = false;
@@ -570,6 +621,7 @@ int main() {
         data.pitch_degrees = session->player.pitch_degrees();
         data.hotbar_index =
             static_cast<unsigned int>(session->hotbar.selected_index());
+        data.hotbar_slots = session->hotbar.slots();
         data.settings = settings;
         data.edited_chunks = session->streamer.edited_chunks();
         if (!save_game(kSavePath, data)) {
@@ -583,6 +635,7 @@ int main() {
     const auto enter_playing = [&]() {
         state = AppState::Playing;
         physics_accumulator = 0.0f;
+        inventory_open = false;
         last_feet = session->player.position();
         step_distance = 0.0f;
         feedback_text.clear();
@@ -603,7 +656,14 @@ int main() {
                 quit = true;
             }
         } else if (state == AppState::Playing) {
-            if (IsKeyPressed(KEY_ESCAPE)) {
+            if (inventory_open) {
+                // Frozen behind the overlay (streaming continues below);
+                // E/Esc closes here, tile clicks in the HUD pass.
+                if (IsKeyPressed(KEY_E) || IsKeyPressed(KEY_ESCAPE)) {
+                    inventory_open = false;
+                    DisableCursor();
+                }
+            } else if (IsKeyPressed(KEY_ESCAPE)) {
                 state = AppState::Paused;
                 EnableCursor();
             } else {
@@ -684,6 +744,10 @@ int main() {
                         }
                     }
                 }
+                if (IsKeyPressed(KEY_E)) {
+                    inventory_open = true;
+                    EnableCursor();
+                }
             }
             service_streamer();
         } else {  // Paused: world keeps streaming behind the menu
@@ -714,7 +778,7 @@ int main() {
         }
         EndMode3D();
 
-        if (state == AppState::Playing) {
+        if (state == AppState::Playing && !inventory_open) {
             const Vec3 pos = session->player.position();
             const Vec3 vel = session->player.velocity();
             const float speed =
@@ -789,9 +853,19 @@ int main() {
                 }
             }
 
-            DrawText("Cubestead (M5) - WASD walk, Space jump, Shift sprint, "
-                     "LMB break, RMB place, 1-9/wheel block, Esc pause",
+            DrawText("Cubestead (M6) - WASD walk, Space jump, Shift sprint, "
+                     "LMB break, RMB place, 1-9/wheel block, E inventory, Esc pause",
                      12, window.height() - 28, 16, kTextColor);
+        } else if (state == AppState::Playing) {
+            // Inventory open (P2): pick a block for the selected slot.
+            if (const std::optional<BlockType> picked = draw_inventory_ui(
+                    window.width(), window.height(),
+                    session->hotbar.selected_index())) {
+                session->hotbar.set_slot(session->hotbar.selected_index(), *picked);
+                session->unsaved_edits = true;
+                inventory_open = false;
+                DisableCursor();
+            }
         } else if (state == AppState::Paused) {
             const PauseAction action = draw_pause_ui(
                 window.width(), window.height(), *session, settings, feedback_text);
