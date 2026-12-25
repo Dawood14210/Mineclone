@@ -29,7 +29,8 @@ respawns you on the surface above where you went down. A procedural soundscape f
 altitude and speed, water lapping when you wade or dive, and random birdsong by day
 (all muffled underwater). Sprinting widens the view a touch, and hard landings dip the
 camera, kick up dust, and thud — falls past ~3 blocks hurt, so watch the drop. The sky itself comes alive: a sun (warm disc with a halo) arcs from dawn
-to dusk, the moon rides opposite it, and the seeded star field fades in after dark.
+to dusk, the moon rides opposite it, and the seeded star field fades in after dark. The selected block rides in your hand at the bottom-right of the
+view — bobbing as you walk and chopping on every break and place.
 Chunks (16 × 128 × 16) generate and mesh on worker threads around you, upload on the main thread,
 and unload out of radius so memory stays bounded. The player is a 0.6 × 1.8 × 0.6 box with gravity,
 jumping, and sprinting, collided against the voxel grid at a fixed 60 Hz physics step — including
@@ -129,6 +130,7 @@ with unsaved edits. (The old free-fly camera is retired.)
   `clouds` (deterministic seeded cloud-layer pattern + run-merged box meshing),
   `particles` (block break/place debris bursts: deterministic spawner + simulation),
   `ambient` (soundscape director: wind/water bed levels + birdsong scheduling),
+  `viewmodel` (held-block walk bob, idle sway, and chop-swing animation),
   `lighting` (two-channel sky/block-light flood fill over the snapshot, folded into the
   mesher's vertex colours),
   `worldgen` (seeded FastNoiseLite heightmap terrain with cave worms and hashed tree placement),

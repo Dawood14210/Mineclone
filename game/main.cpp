@@ -61,7 +61,9 @@
 #include "chunk.hpp"
 #include "clouds.hpp"
 #include "ambient.hpp"
+#include "atlas.hpp"
 #include "particles.hpp"
+#include "viewmodel.hpp"
 #include "day_cycle.hpp"
 #include "chunk_streamer.hpp"
 #include "editing.hpp"
@@ -245,6 +247,7 @@ struct Session {
     cubestead::game::ParticleSystem particles;  // debris bursts (P2 extra)
     cubestead::game::AmbientDirector ambient;   // soundscape (P2 extra)
     std::vector<cubestead::engine::Vec3> stars;  // night sky (P2 extra)
+    cubestead::game::ViewmodelAnimator viewmodel;  // held block (P2 extra)
     int seed = 1337;
     std::string world_name = "My World";
     bool unsaved_edits = false;
@@ -713,6 +716,96 @@ void draw_sky_bodies(const cubestead::engine::Vec3& eye,
     EndBlendMode();
 }
 
+// Held-block viewmodel (P2 extra): the selected hotbar block as a small
+// textured cube riding the bottom-right of the camera (walk bob + chop
+// swing from ViewmodelAnimator). Depth test/write off so it never clips
+// into walls — the HUD is a separate 2D pass drawn afterwards. Face
+// UVs/shading mirror the mesher (top brightest, side art upright);
+// corners wind outward in the right-handed (right, up', -forward')
+// basis with the swing rotated about camera-right.
+void draw_viewmodel(cubestead::game::BlockType block, unsigned int texture_id,
+                    const cubestead::engine::Vec3& eye,
+                    const cubestead::engine::Vec3& right,
+                    const cubestead::engine::Vec3& up,
+                    const cubestead::engine::Vec3& forward,
+                    const cubestead::game::ViewmodelPose& vm,
+                    const Color& tint) {
+    const Vec3 centre = eye + right * (vm.right_offset + vm.bob_right) +
+                        up * (vm.down_offset + vm.bob_up) +
+                        forward * (vm.forward_offset + vm.swing_forward);
+    const float angle = vm.swing_angle_degrees * (3.14159265f / 180.0f);
+    const float cos_a = std::cos(angle);
+    const float sin_a = std::sin(angle);
+    const Vec3 up_rot = up * cos_a + forward * sin_a;
+    const Vec3 neg_fwd = (forward * cos_a - up * sin_a) * -1.0f;
+    constexpr float kHalf = 0.16f;
+    const auto corner = [&centre, &right, &up_rot, &neg_fwd](float sx, float sy,
+                                                             float sz) {
+        return centre + right * (sx * kHalf) + up_rot * (sy * kHalf) +
+               neg_fwd * (sz * kHalf);
+    };
+    const auto mul = [](unsigned char a, unsigned char b) {
+        return static_cast<unsigned char>(
+            (static_cast<unsigned>(a) * static_cast<unsigned>(b)) / 255u);
+    };
+    const cubestead::game::UvRect rect_top = cubestead::game::tile_uv_rect(
+        cubestead::game::tile_for_face(block, cubestead::game::Face::Top));
+    const cubestead::game::UvRect rect_bottom = cubestead::game::tile_uv_rect(
+        cubestead::game::tile_for_face(block, cubestead::game::Face::Bottom));
+    const cubestead::game::UvRect rect_side = cubestead::game::tile_uv_rect(
+        cubestead::game::tile_for_face(block, cubestead::game::Face::North));
+    const auto face = [&](const Vec3& c0, const Vec3& c1, const Vec3& c2,
+                          const Vec3& c3, const cubestead::game::UvRect& rect,
+                          const float uvs[4][2], float shade) {
+        rlColor4ub(mul(static_cast<unsigned char>(255.0f * shade), tint.r),
+                   mul(static_cast<unsigned char>(255.0f * shade), tint.g),
+                   mul(static_cast<unsigned char>(255.0f * shade), tint.b),
+                   255);
+        const Vec3 corners[4] = {c0, c1, c2, c3};
+        const int order[6] = {0, 1, 2, 0, 2, 3};
+        for (const int idx : order) {
+            rlTexCoord2f(rect.u0 + uvs[idx][0] * (rect.u1 - rect.u0),
+                         rect.v0 + uvs[idx][1] * (rect.v1 - rect.v0));
+            rlVertex3f(corners[idx].x, corners[idx].y, corners[idx].z);
+        }
+    };
+
+    BeginBlendMode(BLEND_ALPHA);
+    rlDisableDepthTest();
+    rlDisableDepthMask();
+    rlSetTexture(texture_id);
+    rlBegin(RL_TRIANGLES);
+    {  // Top (+Y local), bottom (-Y)
+        const float uv[4][2] = {{0, 0}, {0, 1}, {1, 1}, {1, 0}};
+        face(corner(-1, 1, -1), corner(-1, 1, 1), corner(1, 1, 1),
+             corner(1, 1, -1), rect_top, uv, 1.0f);
+        const float uvb[4][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
+        face(corner(-1, -1, -1), corner(1, -1, -1), corner(1, -1, 1),
+             corner(-1, -1, 1), rect_bottom, uvb, 0.5f);
+    }
+    {  // Toward camera (+Z local) and away (-Z), side art upright
+        const float uv[4][2] = {{0, 1}, {1, 1}, {1, 0}, {0, 0}};
+        face(corner(-1, -1, 1), corner(1, -1, 1), corner(1, 1, 1),
+             corner(-1, 1, 1), rect_side, uv, 0.8f);
+        const float uvb[4][2] = {{1, 1}, {0, 1}, {0, 0}, {1, 0}};
+        face(corner(1, -1, -1), corner(-1, -1, -1), corner(-1, 1, -1),
+             corner(1, 1, -1), rect_side, uvb, 0.8f);
+    }
+    {  // Right (+X) and left (-X)
+        const float uv[4][2] = {{0, 1}, {1, 1}, {1, 0}, {0, 0}};
+        face(corner(1, -1, 1), corner(1, -1, -1), corner(1, 1, -1),
+             corner(1, 1, 1), rect_side, uv, 0.62f);
+        const float uvb[4][2] = {{1, 1}, {0, 1}, {0, 0}, {1, 0}};
+        face(corner(-1, -1, -1), corner(-1, -1, 1), corner(-1, 1, 1),
+             corner(-1, 1, -1), rect_side, uvb, 0.62f);
+    }
+    rlEnd();
+    rlSetTexture(0);
+    rlEnableDepthMask();
+    rlEnableDepthTest();
+    EndBlendMode();
+}
+
 void draw_particles(const cubestead::game::ParticleSystem& system,
                     const cubestead::engine::Vec3& right,
                     const cubestead::engine::Vec3& up, const Color& tint) {
@@ -1000,6 +1093,13 @@ int main() {
                 session->cloud_drift_cells +=
                     delta * cubestead::game::kCloudDriftCellsPerSecond;
                 session->particles.update(delta);
+                {
+                    const Vec3 vm_vel = session->player.velocity();
+                    session->viewmodel.update(
+                        delta,
+                        std::sqrt(vm_vel.x * vm_vel.x + vm_vel.z * vm_vel.z),
+                        session->player.on_ground());
+                }
                 apply_ambient(delta);
 
                 // Footsteps: every ~2.2 blocks travelled while grounded.
@@ -1062,6 +1162,7 @@ int main() {
                             session->particles.spawn_block_place(edit_centre,
                                                                  edit.current);
                         }
+                        session->viewmodel.trigger_swing();
                         session->streamer.record_edit(edit.chunk);
                         session->unsaved_edits = true;
                         for (const ChunkCoord coord : affected_chunks(
@@ -1127,6 +1228,14 @@ int main() {
                          to_raylib_color(session->day_cycle.sun_tint()));
         draw_particles(session->particles, pose.right, pose.up,
                        to_raylib_color(session->day_cycle.sun_tint()));
+        if (state == AppState::Playing && !inventory_open) {
+            draw_viewmodel(session->hotbar.selected_block(),
+                           session->renderer.texture_id(), pose.eye,
+                           pose.right, pose.up, pose.forward,
+                           session->viewmodel.pose(
+                               static_cast<float>(GetTime())),
+                           to_raylib_color(session->day_cycle.sun_tint()));
+        }
         EndMode3D();
         if (submerged) {
             // Murk overlay dims the clipped-distance view into fog.
