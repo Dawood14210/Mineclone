@@ -15,7 +15,10 @@ flight (Space up / Left Ctrl down, Shift boosts; still collides with blocks, ign
 and is not persisted — loading a save always starts grounded). Swimming works too: you sink
 slowly in water and hold Space to swim up (and out onto a 1-block shore). The sun cycles over
 8 minutes through dawn, day, dusk, and night (sky colour and light tint follow, the phase is
-saved with the world, and the HUD shows a clock).
+saved with the world, and the HUD shows a clock). Glowstone (hotbar slot 9, or assign it
+via E) is a light source: place it to light caves and rooms — sky light and lamplight both
+flood-fill through the world, so shaded areas, overhangs, and underground tunnels fall dark
+while glowstone pools brighten their surroundings.
 Chunks (16 × 128 × 16) generate and mesh on worker threads around you, upload on the main thread,
 and unload out of radius so memory stays bounded. The player is a 0.6 × 1.8 × 0.6 box with gravity,
 jumping, and sprinting, collided against the voxel grid at a fixed 60 Hz physics step — including
@@ -79,8 +82,7 @@ wireframe-highlighted around the centre crosshair, and the 9-slot hotbar sits at
 with the selected slot outlined and its block name shown above. The HUD also counts edited chunks
 and marks unsaved edits with `*unsaved`. Esc opens the pause menu instead of quitting; saving is
 explicit there (Save / Save & Title), with a safety net that auto-saves if you close the window
-with unsaved edits. (The old free-fly camera is retired
-for now; creative flight is a later P2 extra.)
+with unsaved edits. (The old free-fly camera is retired.)
 
 | Input | Action |
 | --- | --- |
@@ -107,10 +109,12 @@ for now; creative flight is a later P2 extra.)
   sky colour/light tint maths for the day-night cycle).
 - `game/` — Cubestead itself, built as the platform-independent `cubestead_game` library plus the
   app-only raylib glue: `block` (block types/properties), `chunk` (16 × 128 × 16 block storage and
-  world/chunk coordinate conversion), `atlas` (procedural 128 × 128 placeholder atlas: eleven
+  world/chunk coordinate conversion), `atlas` (procedural 128 × 128 placeholder atlas: twelve
   16 × 16 tiles in a 4 × 4 padded grid), `chunk_mesher` (pure face-culled mesh builder — per-face shading and ambient occlusion baked into
   vertex colours, transparent blocks split into a second pass, submeshes split before raylib's
   65,536-vertex limit), `chunk_snapshot` (centre chunk + neighbour halo, the mesher input),
+  `lighting` (two-channel sky/block-light flood fill over the snapshot, folded into the
+  mesher's vertex colours),
   `worldgen` (seeded FastNoiseLite heightmap terrain with cave worms and hashed tree placement),
   `world` (loaded-chunk store), `chunk_streamer`
   (coordinates worker generation/meshing around the player, remeshes edited chunks, replays

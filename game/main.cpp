@@ -534,7 +534,7 @@ void handle_field_input(TextField focused, std::string& name_text,
     return action;
 }
 
-// Inventory overlay (P2): a 3x3 grid of every placeable block. Returns the
+// Inventory overlay (P2): a 3-column grid of every placeable block. Returns the
 // clicked block type, or std::nullopt when no tile was clicked this frame.
 [[nodiscard]] std::optional<BlockType> draw_inventory_ui(
     int width, int height, std::size_t selected_slot) {
@@ -544,10 +544,20 @@ void handle_field_input(TextField focused, std::string& name_text,
     constexpr int kTileHeight = 60;
     constexpr int kGap = 10;
     constexpr int kPanelPadding = 28;
+    // Every placeable block: all non-air types in the enum (so new
+    // blocks like glowstone appear here automatically).
+    std::array<BlockType, static_cast<std::size_t>(BlockType::Count) - 1u>
+        blocks{};
+    std::size_t block_count = 0;
+    for (int i = 1; i < static_cast<int>(BlockType::Count); ++i) {
+        blocks[block_count++] = static_cast<BlockType>(i);
+    }
+    const int rows = (static_cast<int>(block_count) + 2) / 3;
+
     const int grid_width = 3 * kTileWidth + 2 * kGap;
     const int panel_width = grid_width + 2 * kPanelPadding;
     const int panel_height =
-        24 + 30 + 3 * kTileHeight + 2 * kGap + 16 + 22;
+        24 + 30 + rows * kTileHeight + (rows - 1) * kGap + 16 + 22;
     const int panel_x = (width - panel_width) / 2;
     const int panel_y = (height - panel_height) / 2;
     draw_panel(Rectangle{static_cast<float>(panel_x), static_cast<float>(panel_y),
@@ -560,9 +570,8 @@ void handle_field_input(TextField focused, std::string& name_text,
     DrawText(heading, panel_x + kPanelPadding, panel_y + 22, 24, kTextColor);
 
     std::optional<BlockType> picked;
-    const std::array<BlockType, kHotbarSlotCount> blocks = default_hotbar_slots();
     const int grid_y = panel_y + 24 + 30;
-    for (std::size_t i = 0; i < kHotbarSlotCount; ++i) {
+    for (std::size_t i = 0; i < block_count; ++i) {
         const int col = static_cast<int>(i % 3u);
         const int row = static_cast<int>(i / 3u);
         const Rectangle rect{
@@ -759,8 +768,10 @@ int main() {
                         }
                         session->streamer.record_edit(edit.chunk);
                         session->unsaved_edits = true;
-                        for (const ChunkCoord coord :
-                             affected_chunks(edit.block_x, edit.block_z)) {
+                        for (const ChunkCoord coord : affected_chunks(
+                                 edit.block_x, edit.block_z,
+                                 block_change_affects_light(edit.previous,
+                                                            edit.current))) {
                             session->streamer.invalidate_chunk(coord);
                         }
                     }
