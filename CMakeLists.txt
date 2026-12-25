@@ -42,7 +42,8 @@ add_library(cubestead_engine STATIC
     engine/free_camera.cpp
     engine/fps_counter.cpp
     engine/frustum.cpp
-    engine/job_system.cpp)
+    engine/job_system.cpp
+    engine/voxel_raycast.cpp)
 add_library(cubestead::engine ALIAS cubestead_engine)
 
 target_include_directories(cubestead_engine PUBLIC
