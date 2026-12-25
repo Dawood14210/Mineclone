@@ -20,7 +20,8 @@ via E) is a light source: place it to light caves and rooms — sky light and la
 flood-fill through the world, so shaded areas, overhangs, and underground tunnels fall dark
 while glowstone pools brighten their surroundings. Movement is interpolated between the fixed 60 Hz physics steps,
 so the view glides smoothly at any refresh rate. Transparent blocks (water, glass, leaves)
-are sorted face-by-face back-to-front, so overlapping translucency blends correctly.
+are sorted face-by-face back-to-front, so overlapping translucency blends correctly. Blocky clouds drift across the sky far overhead
+(purely decorative; they take the day/night tint like everything else).
 Chunks (16 × 128 × 16) generate and mesh on worker threads around you, upload on the main thread,
 and unload out of radius so memory stays bounded. The player is a 0.6 × 1.8 × 0.6 box with gravity,
 jumping, and sprinting, collided against the voxel grid at a fixed 60 Hz physics step — including
@@ -117,6 +118,7 @@ with unsaved edits. (The old free-fly camera is retired.)
   vertex colours, transparent blocks split into a second pass, submeshes split before raylib's
   65,536-vertex limit), `chunk_snapshot` (centre chunk + neighbour halo, the mesher input),
   `transparent_sort` (per-face back-to-front ordering for the transparent pass),
+  `clouds` (deterministic seeded cloud-layer pattern + run-merged box meshing),
   `lighting` (two-channel sky/block-light flood fill over the snapshot, folded into the
   mesher's vertex colours),
   `worldgen` (seeded FastNoiseLite heightmap terrain with cave worms and hashed tree placement),

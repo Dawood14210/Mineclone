@@ -55,9 +55,11 @@
 #include <utility>
 
 #include <raylib.h>
+#include <rlgl.h>
 
 #include "block.hpp"
 #include "chunk.hpp"
+#include "clouds.hpp"
 #include "day_cycle.hpp"
 #include "chunk_streamer.hpp"
 #include "editing.hpp"
@@ -226,6 +228,7 @@ struct Session {
     Player player;
     Hotbar hotbar;
     DayCycle day_cycle;  // sun phase (P2), restored from the save
+    float cloud_drift_cells = 0.0f;  // cloud pattern offset (P2 extra)
     int seed = 1337;
     std::string world_name = "My World";
     bool unsaved_edits = false;
@@ -592,6 +595,43 @@ void handle_field_input(TextField focused, std::string& name_text,
 
 }  // namespace
 
+namespace {
+
+// Drifting cloud layer (P2 extra): rebuilds the pure-logic triangles
+// around the camera and submits them as one translucent batch. Depth
+// test stays on (terrain occludes clouds), depth write off; the
+// day/night tint multiplies the baked face shading like the world
+// passes. Call between BeginMode3D/EndMode3D.
+void draw_cloud_layer(std::uint32_t seed, float drift_cells,
+                      const cubestead::engine::Vec3& eye, const Color& tint) {
+    const int centre_x = static_cast<int>(std::floor(eye.x));
+    const int centre_z = static_cast<int>(std::floor(eye.z));
+    const std::vector<cubestead::game::CloudVertex> triangles =
+        cubestead::game::build_cloud_triangles(seed, centre_x, centre_z,
+                                               drift_cells);
+    if (triangles.empty()) {
+        return;
+    }
+    const auto mul = [](unsigned char a, unsigned char b) {
+        return static_cast<unsigned char>(
+            (static_cast<unsigned>(a) * static_cast<unsigned>(b)) / 255u);
+    };
+    BeginBlendMode(BLEND_ALPHA);
+    rlDisableDepthMask();
+    rlSetTexture(0);  // flat vertex colours, no atlas
+    rlBegin(RL_TRIANGLES);
+    for (const cubestead::game::CloudVertex& vertex : triangles) {
+        rlColor4ub(mul(vertex.r, tint.r), mul(vertex.g, tint.g),
+                   mul(vertex.b, tint.b), mul(vertex.a, tint.a));
+        rlVertex3f(vertex.x, vertex.y, vertex.z);
+    }
+    rlEnd();
+    rlEnableDepthMask();
+    EndBlendMode();
+}
+
+}  // namespace
+
 int main() {
     WindowConfig config{};
     config.width = 1280;
@@ -685,6 +725,8 @@ int main() {
         if (state == AppState::Title) {
             // Slow panorama behind the menu; chunks keep streaming.
             session->player.add_rotation(delta * 3.0f, 0.0f);
+            session->cloud_drift_cells +=
+                delta * cubestead::game::kCloudDriftCellsPerSecond;
             service_streamer();
             handle_field_input(focused_field, name_text, seed_text);
             if (IsKeyPressed(KEY_ESCAPE)) {
@@ -726,6 +768,8 @@ int main() {
                 }
 
                 session->day_cycle.advance(delta);  // the sun marches on
+                session->cloud_drift_cells +=
+                    delta * cubestead::game::kCloudDriftCellsPerSecond;
 
                 // Footsteps: every ~2.2 blocks travelled while grounded.
                 const Vec3 feet_now = session->player.position();
@@ -824,6 +868,9 @@ int main() {
                                   static_cast<float>(current_target->block_z) + 0.5f},
                           1.002f, 1.002f, 1.002f, Color{25, 25, 25, 255});
         }
+        draw_cloud_layer(static_cast<std::uint32_t>(session->seed),
+                         session->cloud_drift_cells, pose.eye,
+                         to_raylib_color(session->day_cycle.sun_tint()));
         EndMode3D();
 
         if (state == AppState::Playing && !inventory_open) {
