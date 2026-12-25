@@ -17,12 +17,12 @@ using namespace cubestead::engine;
 
 namespace {
 
-bool near(float a, float b, float eps = 1e-4f) {
+bool is_near(float a, float b, float eps = 1e-4f) {
     return std::fabs(a - b) <= eps;
 }
 
 bool vec_near(const Vec3& a, const Vec3& b, float eps = 1e-4f) {
-    return near(a.x, b.x, eps) && near(a.y, b.y, eps) && near(a.z, b.z, eps);
+    return is_near(a.x, b.x, eps) && is_near(a.y, b.y, eps) && is_near(a.z, b.z, eps);
 }
 
 constexpr float kApprox = 1e-3f;
@@ -35,7 +35,7 @@ TEST_CASE("Vec3 arithmetic") {
     CHECK(vec_near(a + b, Vec3{5.0f, -3.0f, 9.0f}));
     CHECK(vec_near(a - b, Vec3{-3.0f, 7.0f, -3.0f}));
     CHECK(vec_near(a * 2.0f, Vec3{2.0f, 4.0f, 6.0f}));
-    CHECK(near(length(Vec3{3.0f, 4.0f, 0.0f}), 5.0f));
+    CHECK(is_near(length(Vec3{3.0f, 4.0f, 0.0f}), 5.0f));
     CHECK(vec_near(cross(Vec3{1.0f, 0.0f, 0.0f}, Vec3{0.0f, 1.0f, 0.0f}),
                    Vec3{0.0f, 0.0f, 1.0f}));
     // Zero vector normalizes to zero, not NaN.
@@ -59,30 +59,30 @@ TEST_CASE("FreeCamera yaw rotates the view") {
 TEST_CASE("FreeCamera yaw wraps into [-180, 180)") {
     FreeCamera camera;
     camera.add_rotation(350.0f, 0.0f);
-    CHECK(near(camera.yaw_degrees(), -10.0f, kApprox));
+    CHECK(is_near(camera.yaw_degrees(), -10.0f, kApprox));
     camera.add_rotation(20.0f, 0.0f);
-    CHECK(near(camera.yaw_degrees(), 10.0f, kApprox));
+    CHECK(is_near(camera.yaw_degrees(), 10.0f, kApprox));
     camera.add_rotation(-190.0f, 0.0f);
     // +10 - 190 = -180, which is inside [-180, 180).
-    CHECK(near(camera.yaw_degrees(), -180.0f, kApprox));
+    CHECK(is_near(camera.yaw_degrees(), -180.0f, kApprox));
 }
 
 TEST_CASE("FreeCamera pitch is clamped so the view never flips") {
     FreeCamera camera;
     camera.add_rotation(0.0f, 500.0f);
-    CHECK(near(camera.pitch_degrees(), 89.0f, kApprox));
+    CHECK(is_near(camera.pitch_degrees(), 89.0f, kApprox));
     camera.add_rotation(0.0f, -500.0f);
-    CHECK(near(camera.pitch_degrees(), -89.0f, kApprox));
+    CHECK(is_near(camera.pitch_degrees(), -89.0f, kApprox));
 }
 
 TEST_CASE("FreeCamera constructor clamps pitch and FOV") {
     const FreeCamera high(Vec3{}, 0.0f, 999.0f, 999.0f);
-    CHECK(near(high.pitch_degrees(), 89.0f, kApprox));
-    CHECK(near(high.fov_degrees(), 179.0f, kApprox));
+    CHECK(is_near(high.pitch_degrees(), 89.0f, kApprox));
+    CHECK(is_near(high.fov_degrees(), 179.0f, kApprox));
     const FreeCamera low(Vec3{}, 270.0f, -999.0f, -5.0f);
-    CHECK(near(low.yaw_degrees(), -90.0f, kApprox));
-    CHECK(near(low.pitch_degrees(), -89.0f, kApprox));
-    CHECK(near(low.fov_degrees(), 1.0f, kApprox));
+    CHECK(is_near(low.yaw_degrees(), -90.0f, kApprox));
+    CHECK(is_near(low.pitch_degrees(), -89.0f, kApprox));
+    CHECK(is_near(low.fov_degrees(), 1.0f, kApprox));
 }
 
 TEST_CASE("FreeCamera moves forward along its view direction") {
@@ -102,7 +102,7 @@ TEST_CASE("FreeCamera diagonal movement is not faster than straight") {
     input.right = true;
     camera.update(input, 1.0f);
     // Distance travelled must equal speed * time, not speed * sqrt(2) * time.
-    CHECK(near(length(camera.position()), 10.0f, kApprox));
+    CHECK(is_near(length(camera.position()), 10.0f, kApprox));
 }
 
 TEST_CASE("FreeCamera sprint multiplies speed; up/down are world-space") {
