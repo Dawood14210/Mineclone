@@ -5,8 +5,10 @@ built toward a reusable engine layer in `engine/` (independent of `game/`) plus 
 `game/`. The full brief lives in [docs/PRD.md](docs/PRD.md). All names, textures, and sounds are
 original — no Mojang assets.
 
-**Status: M0 (setup).** A window titled *Cubestead*, a free-flying camera over a debug grid, an FPS
-counter, and unit tests. Chunks, terrain, editing, and saving arrive in later milestones (M1–M6).
+**Status: M1 (one chunk).** A window titled *Cubestead* showing one textured 16 × 128 × 16 chunk —
+stepped grass terrain with a pond, dock, tree, and hut — drawn through a procedural placeholder
+atlas with hidden faces culled. Free-flying camera, FPS counter, and unit tests included. World
+streaming, editing, and saving arrive in later milestones (M2–M6).
 
 ## Build
 
@@ -46,7 +48,10 @@ ctest --test-dir build
 > app. Configure with `cmake -B build -DCUBESTEAD_BUILD_APP=OFF` to build and test only the
 > platform-independent engine code and tests. Leave the option at its default (`ON`) for normal play.
 
-## Controls (M0 free camera)
+## Controls (free camera)
+
+Fly up to the chunk, then around it — the chunk spans x/z ∈ [0, 16] with its terrain surface around
+y = 62–64. The HUD shows the FPS and the chunk's face/vertex counts (4,816 faces in M1).
 
 | Input | Action |
 | --- | --- |
@@ -61,11 +66,16 @@ ctest --test-dir build
 
 - `engine/` — reusable, game-independent code: `window` (RAII raylib window), `free_camera`
   (yaw/pitch free-fly camera), `fps_counter` (smoothed FPS for the HUD), `vec3` (small vector maths).
-- `game/` — Cubestead itself; currently just `main.cpp` (M0 scene). Blocks, chunks, world
-  generation, player, UI, and saves will live here.
-- `tests/` — doctest unit tests for the engine logic (`ctest`).
+- `game/` — Cubestead itself, built as the platform-independent `cubestead_game` library plus the
+  app-only raylib glue: `block` (block types/properties), `chunk` (16 × 128 × 16 block storage and
+  world/chunk coordinate conversion), `atlas` (procedural 128 × 128 placeholder atlas: eleven
+  16 × 16 tiles in a 4 × 4 padded grid), `chunk_mesher` (pure face-culled mesh builder),
+  `sample_chunk` (the handcrafted M1 demo chunk), `chunk_renderer` (main-thread GPU upload/draw,
+  app build only), and `main.cpp`. World generation, player, UI, and saves will join them.
+- `tests/` — doctest unit tests for the engine and game logic (`ctest`).
 - `docs/PRD.md` — product requirements and milestone plan.
 
-Only the main thread calls raylib graphics functions, workers (later milestones) will build vertex
-data from copied chunk snapshots, and chunk meshes will be split to respect raylib's 16-bit index
-limit — see the rules in `docs/PRD.md`.
+Only the main thread calls raylib graphics functions (including mesh upload), workers (from M2)
+will build vertex data from copied chunk snapshots, and chunk meshes are split before raylib's
+65,536-vertex limit (16-bit indices) — see the rules in `docs/PRD.md`. The M1 demo chunk is
+handcrafted; seeded terrain generation replaces it in M2.

@@ -47,6 +47,20 @@ target_compile_features(cubestead_engine PUBLIC cxx_std_20)
 cubestead_apply_warnings(cubestead_engine)
 
 # -----------------------------------------------------------------------------
+# Game library (platform independent: blocks, chunks, atlas, mesher)
+# -----------------------------------------------------------------------------
+add_library(cubestead_game STATIC
+    game/atlas.cpp
+    game/chunk_mesher.cpp
+    game/sample_chunk.cpp)
+add_library(cubestead::game ALIAS cubestead_game)
+
+target_include_directories(cubestead_game PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/game")
+target_compile_features(cubestead_game PUBLIC cxx_std_20)
+cubestead_apply_warnings(cubestead_game)
+
+# -----------------------------------------------------------------------------
 # Dependencies (pinned, fetched at configure time)
 # -----------------------------------------------------------------------------
 include(FetchContent)
@@ -66,9 +80,11 @@ if(CUBESTEAD_BUILD_APP)
     target_sources(cubestead_engine PRIVATE engine/window.cpp)
     target_link_libraries(cubestead_engine PUBLIC raylib)
 
-    add_executable(cubestead_app game/main.cpp)
+    add_executable(cubestead_app
+        game/main.cpp
+        game/chunk_renderer.cpp)
     set_target_properties(cubestead_app PROPERTIES OUTPUT_NAME "Cubestead")
-    target_link_libraries(cubestead_app PRIVATE cubestead::engine)
+    target_link_libraries(cubestead_app PRIVATE cubestead::engine cubestead::game)
     cubestead_apply_warnings(cubestead_app)
 endif()
 
@@ -97,8 +113,11 @@ if(BUILD_TESTING)
     target_include_directories(doctest INTERFACE "${cubestead_doctest_SOURCE_DIR}")
     target_compile_features(doctest INTERFACE cxx_std_20)
 
-    add_executable(cubestead_tests tests/m0_tests.cpp)
-    target_link_libraries(cubestead_tests PRIVATE cubestead::engine doctest::doctest)
+    add_executable(cubestead_tests
+        tests/m0_tests.cpp
+        tests/m1_tests.cpp)
+    target_link_libraries(cubestead_tests PRIVATE
+        cubestead::engine cubestead::game doctest::doctest)
     cubestead_apply_warnings(cubestead_tests)
 
     add_test(NAME cubestead_tests COMMAND cubestead_tests)
