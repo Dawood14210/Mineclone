@@ -122,6 +122,41 @@ void Player::set_position(Vec3 feet_position) noexcept {
     snap_render_state();  // a teleport opens no interpolation bracket
 }
 
+void Player::damage(float amount) noexcept {
+    if (amount > 0.0f) {
+        health_ = std::max(0.0f, health_ - amount);
+    }
+}
+
+void Player::respawn_at(Vec3 feet_position) noexcept {
+    set_position(feet_position);
+    health_ = kMaxHealth;
+    air_seconds_ = kMaxAirSeconds;
+    drown_accum_ = 0.0f;
+    eye_submerged_ = false;
+}
+
+void Player::update_breathing(float dt, const World& world) {
+    const int bx = static_cast<int>(std::floor(position_.x));
+    const int by = static_cast<int>(std::floor(position_.y + kEyeHeight));
+    const int bz = static_cast<int>(std::floor(position_.z));
+    eye_submerged_ = world.block_at_world(bx, by, bz) == BlockType::Water;
+    if (eye_submerged_) {
+        air_seconds_ = std::max(0.0f, air_seconds_ - dt);
+        if (air_seconds_ <= 0.0f) {
+            drown_accum_ += dt;
+            while (drown_accum_ >= 0.5f) {  // 1 hp per half second held
+                drown_accum_ -= 0.5f;
+                health_ = std::max(0.0f, health_ - 1.0f);
+            }
+        }
+    } else {
+        air_seconds_ =
+            std::min(kMaxAirSeconds, air_seconds_ + dt * kAirRefillRate);
+        drown_accum_ = 0.0f;
+    }
+}
+
 void Player::step(float dt, const PlayerInput& input, const World& world) {
     if (!(dt > 0.0f) || !std::isfinite(dt)) {
         return;
@@ -134,6 +169,7 @@ void Player::step(float dt, const PlayerInput& input, const World& world) {
 
     // Water check at the pre-move position (flight overrides swimming).
     in_water_ = !flying_ && overlaps_water(world, bounds_min(), bounds_max());
+    update_breathing(dt, world);
 
     // --- Horizontal wish direction (yaw-relative, pitch ignored) ---------
     const Vec3 fwd = look_.forward();

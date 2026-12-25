@@ -796,3 +796,55 @@ TEST_CASE("Particle palette and life fade (P2 particles)") {
     glass.spawn_block_break(Vec3{}, BlockType::Glass);
     CHECK(glass.particles().front().a == 170);  // translucent shards
 }
+
+TEST_CASE("Breath drains underwater, refills in air, drowning kills (P2)") {
+    World world = make_swim_world();
+    // Feet on the lakebed (y=10); eye at 11.62 is inside water (y 10..13).
+    Player player(Vec3{12.5f, 10.0f, 8.5f});
+    CHECK(is_near(player.air_fraction(), 1.0f));
+    CHECK(is_near(player.health(), Player::kMaxHealth));
+
+    run_steps(player, world, PlayerInput{}, 60);  // 1 s submerged
+    CHECK(player.eye_submerged());
+    CHECK(is_near(player.air_fraction(),
+                  1.0f - 1.0f / Player::kMaxAirSeconds, 0.02f));
+    CHECK(is_near(player.health(), Player::kMaxHealth));
+
+    // Eye above the surface (14.62 > water top 14): air refills.
+    const float air_before = player.air_fraction();
+    player.set_position(Vec3{12.5f, 13.0f, 8.5f});
+    run_steps(player, world, PlayerInput{}, 5);
+    CHECK_FALSE(player.eye_submerged());
+    CHECK(player.air_fraction() > air_before);
+
+    // Stay under: lungs empty at ~15 s, then drowning damage to death.
+    player.set_position(Vec3{12.5f, 10.0f, 8.5f});
+    int guard = 0;
+    while (!player.dead() && guard++ < 60) {
+        run_steps(player, world, PlayerInput{}, 60);
+    }
+    CHECK(player.dead());
+    CHECK(player.air_fraction() == 0.0f);
+    CHECK(player.health() == 0.0f);
+
+    // Respawn restores everything at the new spot.
+    player.respawn_at(Vec3{12.5f, 20.0f, 8.5f});
+    CHECK_FALSE(player.dead());
+    CHECK(is_near(player.health(), Player::kMaxHealth));
+    CHECK(is_near(player.air_fraction(), 1.0f));
+}
+
+TEST_CASE("Breath stays full in air; damage() clamps (P2)") {
+    World world = make_flight_world();
+    Player player(Vec3{8.5f, 15.0f, 8.5f});  // airborne, eye in air
+    run_steps(player, world, PlayerInput{}, 120);
+    CHECK_FALSE(player.eye_submerged());
+    CHECK(is_near(player.air_fraction(), 1.0f));
+
+    player.damage(3.0f);
+    CHECK(is_near(player.health(), Player::kMaxHealth - 3.0f));
+    player.damage(-5.0f);  // negative damage ignored
+    CHECK(is_near(player.health(), Player::kMaxHealth - 3.0f));
+    player.damage(1000.0f);
+    CHECK(player.dead());
+}

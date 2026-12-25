@@ -29,6 +29,13 @@
 // (strong enough to climb out onto a 1-block shore). Creative flight
 // (set_flying) overrides water physics. in_water() reports the state
 // computed at the last step().
+//
+// Breathing (P2 extra): when the eye (not just the feet) is submerged,
+// air drains over kMaxAirSeconds; empty lungs then take drowning damage
+// (kDrownDamagePerSecond) until health runs out (dead()). Surfacing
+// refills air three times faster than it drains. Applies in flight too
+// — flying underwater still holds your breath. respawn_at() restores
+// health/air at a new position; the caller picks a sensible spot.
 
 #include "free_camera.hpp"
 #include "vec3.hpp"
@@ -62,6 +69,10 @@ public:
     static constexpr float kSwimSinkSpeed = 2.5f;      // max sinking speed
     static constexpr float kSwimGravity = 12.0f;       // sinking accel
     static constexpr float kSwimUpAccel = 40.0f;       // ascent accel
+    static constexpr float kMaxAirSeconds = 15.0f;     // full breath
+    static constexpr float kAirRefillRate = 3.0f;      // x drain rate
+    static constexpr float kMaxHealth = 20.0f;
+    static constexpr float kDrownDamagePerSecond = 2.0f;
     static constexpr float kGravity = 30.0f;    // blocks per second squared
     static constexpr float kJumpVelocity = 10.0f;  // ~1.67 block jump height
     static constexpr float kTerminalVelocity = 50.0f;
@@ -93,6 +104,18 @@ public:
     // True when the player box overlapped water at the last step()
     // (always false while flying). Drives the HUD swim state.
     [[nodiscard]] bool in_water() const noexcept { return in_water_; }
+
+    // Breathing/health (eye-submerged state from the last step()).
+    [[nodiscard]] bool eye_submerged() const noexcept { return eye_submerged_; }
+    [[nodiscard]] float air_fraction() const noexcept {
+        return air_seconds_ / kMaxAirSeconds;
+    }
+    [[nodiscard]] float air_seconds() const noexcept { return air_seconds_; }
+    [[nodiscard]] float health() const noexcept { return health_; }
+    [[nodiscard]] bool dead() const noexcept { return health_ <= 0.0f; }
+    void damage(float amount) noexcept;
+    // Teleports with full health/air (post-drowning respawn).
+    void respawn_at(engine::Vec3 feet_position) noexcept;
 
     void add_rotation(float delta_yaw_degrees, float delta_pitch_degrees) noexcept {
         look_.add_rotation(delta_yaw_degrees, delta_pitch_degrees);
@@ -136,6 +159,9 @@ public:
     // Teleports the feet to a new position, zeroing velocity and grounding.
     void set_position(engine::Vec3 feet_position) noexcept;
 
+    // Breath drain/refill + drowning damage for one step (eye check).
+    void update_breathing(float dt, const World& world);
+
     // Advances one fixed physics step (expected: dt == kFixedStep).
     void step(float dt, const PlayerInput& input, const World& world);
 
@@ -150,6 +176,10 @@ private:
     bool on_ground_ = false;
     bool flying_ = false;
     bool in_water_ = false;
+    bool eye_submerged_ = false;
+    float air_seconds_ = kMaxAirSeconds;
+    float health_ = kMaxHealth;
+    float drown_accum_ = 0.0f;
 };
 
 }  // namespace cubestead::game
