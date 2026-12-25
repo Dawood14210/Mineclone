@@ -1,5 +1,6 @@
 #include "player.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <vector>
 
@@ -19,12 +20,15 @@ struct BlockPos {
     int z = 0;
 };
 
-// All solid blocks whose unit cubes strictly overlap the given AABB.
-// Touching faces (standing exactly on a floor) do not count as overlap.
-[[nodiscard]] std::vector<BlockPos> overlapping_solids(const World& world,
+// All blocks matching `matches` whose unit cubes strictly overlap the
+// given AABB. Touching faces (standing exactly on a floor) do not count
+// as overlap.
+template <typename Matches>
+[[nodiscard]] std::vector<BlockPos> overlapping_blocks(const World& world,
                                                        const Vec3& min_corner,
-                                                       const Vec3& max_corner) {
-    std::vector<BlockPos> solids;
+                                                       const Vec3& max_corner,
+                                                       Matches matches) {
+    std::vector<BlockPos> hits;
     const int x0 = static_cast<int>(std::floor(min_corner.x));
     const int x1 = static_cast<int>(std::floor(max_corner.x));
     const int y0 = static_cast<int>(std::floor(min_corner.y));
@@ -42,13 +46,28 @@ struct BlockPos {
                     max_corner.y > static_cast<float>(by) &&
                     min_corner.z < static_cast<float>(bz + 1) &&
                     max_corner.z > static_cast<float>(bz);
-                if (overlaps && is_solid(world.block_at_world(bx, by, bz))) {
-                    solids.push_back(BlockPos{bx, by, bz});
+                if (overlaps && matches(world.block_at_world(bx, by, bz))) {
+                    hits.push_back(BlockPos{bx, by, bz});
                 }
             }
         }
     }
-    return solids;
+    return hits;
+}
+
+[[nodiscard]] std::vector<BlockPos> overlapping_solids(const World& world,
+                                                       const Vec3& min_corner,
+                                                       const Vec3& max_corner) {
+    return overlapping_blocks(world, min_corner, max_corner,
+                              [](BlockType block) { return is_solid(block); });
+}
+
+[[nodiscard]] bool overlaps_water(const World& world, const Vec3& min_corner,
+                                  const Vec3& max_corner) {
+    return !overlapping_blocks(
+                world, min_corner, max_corner,
+                [](BlockType block) { return block == BlockType::Water; })
+                .empty();
 }
 
 }  // namespace
@@ -71,6 +90,7 @@ void Player::set_position(Vec3 feet_position) noexcept {
     position_ = feet_position;
     velocity_ = Vec3{};
     on_ground_ = false;
+    in_water_ = false;
     look_.set_position(eye_position());
 }
 
@@ -78,6 +98,9 @@ void Player::step(float dt, const PlayerInput& input, const World& world) {
     if (!(dt > 0.0f) || !std::isfinite(dt)) {
         return;
     }
+
+    // Water check at the pre-move position (flight overrides swimming).
+    in_water_ = !flying_ && overlaps_water(world, bounds_min(), bounds_max());
 
     // --- Horizontal wish direction (yaw-relative, pitch ignored) ---------
     const Vec3 fwd = look_.forward();
@@ -101,10 +124,13 @@ void Player::step(float dt, const PlayerInput& input, const World& world) {
         wish = engine::normalized(wish);  // diagonals are not faster
     }
 
-    const float speed =
+    float speed =
         flying_
             ? (input.sprint ? kFlySpeed * kFlySprintMultiplier : kFlySpeed)
             : (input.sprint ? kWalkSpeed * kSprintMultiplier : kWalkSpeed);
+    if (in_water_) {
+        speed *= kSwimSpeedFactor;  // water drag (sprint still applies)
+    }
     velocity_.x = wish.x * speed;
     velocity_.z = wish.z * speed;
 
@@ -114,6 +140,18 @@ void Player::step(float dt, const PlayerInput& input, const World& world) {
         // The axis-separated collision below still applies, so flight
         // respects floors, walls, and ceilings exactly like walking.
         velocity_.y = (input.up ? speed : 0.0f) - (input.down ? speed : 0.0f);
+    } else if (in_water_) {
+        // Swimming: sink slowly toward -kSwimSinkSpeed; holding jump
+        // accelerates upward to kSwimUpSpeed. Because the check is any
+        // overlap, ascent continues until the feet leave the water,
+        // which is enough to climb onto a 1-block shore.
+        if (input.jump) {
+            velocity_.y =
+                std::min(kSwimUpSpeed, velocity_.y + kSwimUpAccel * dt);
+        } else {
+            velocity_.y =
+                std::max(-kSwimSinkSpeed, velocity_.y - kSwimGravity * dt);
+        }
     } else {
         if (on_ground_ && input.jump) {
             velocity_.y = kJumpVelocity;

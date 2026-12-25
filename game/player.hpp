@@ -15,7 +15,13 @@
 //
 // Position is the centre of the feet. Collision queries go through
 // World::block_at_world in world coordinates, so chunk borders are handled
-// exactly like anywhere else. Water is not solid yet (swimming is P2).
+// exactly like anywhere else.
+//
+// Swimming (P2): when the box overlaps any water, gravity softens to a
+// slow sink, horizontal speed drops, and holding jump swims upward
+// (strong enough to climb out onto a 1-block shore). Creative flight
+// (set_flying) overrides water physics. in_water() reports the state
+// computed at the last step().
 
 #include "free_camera.hpp"
 #include "vec3.hpp"
@@ -44,6 +50,11 @@ public:
     static constexpr float kSprintMultiplier = 1.8f;
     static constexpr float kFlySpeed = 10.0f;          // creative flight
     static constexpr float kFlySprintMultiplier = 2.0f;
+    static constexpr float kSwimSpeedFactor = 0.55f;   // horizontal drag
+    static constexpr float kSwimUpSpeed = 4.0f;        // jump-key ascent
+    static constexpr float kSwimSinkSpeed = 2.5f;      // max sinking speed
+    static constexpr float kSwimGravity = 12.0f;       // sinking accel
+    static constexpr float kSwimUpAccel = 40.0f;       // ascent accel
     static constexpr float kGravity = 30.0f;    // blocks per second squared
     static constexpr float kJumpVelocity = 10.0f;  // ~1.67 block jump height
     static constexpr float kTerminalVelocity = 50.0f;
@@ -71,6 +82,10 @@ public:
     // enabling flight hovers in place and disabling it starts a plain fall.
     [[nodiscard]] bool flying() const noexcept { return flying_; }
     void set_flying(bool flying) noexcept;
+
+    // True when the player box overlapped water at the last step()
+    // (always false while flying). Drives the HUD swim state.
+    [[nodiscard]] bool in_water() const noexcept { return in_water_; }
 
     void add_rotation(float delta_yaw_degrees, float delta_pitch_degrees) noexcept {
         look_.add_rotation(delta_yaw_degrees, delta_pitch_degrees);
@@ -106,6 +121,7 @@ private:
     engine::FreeCamera look_;
     bool on_ground_ = false;
     bool flying_ = false;
+    bool in_water_ = false;
 };
 
 }  // namespace cubestead::game

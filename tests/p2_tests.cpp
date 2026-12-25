@@ -148,3 +148,121 @@ TEST_CASE("Toggling flight off mid-air resumes gravity") {
     CHECK(player.on_ground());
     CHECK(is_near(player.position().y, static_cast<float>(kFloorTop)));
 }
+
+namespace {
+
+// Pool world: lakebed top at y=10, water filling y in [10, 14) for
+// x in [4, 20), and a shore plateau with top at y=14 for x in [20, 32)
+// (the same height as the water surface, so a swimmer at the surface can
+// step straight onto it).
+World make_swim_world() {
+    World world{WorldGenerator{WorldGenParams{}}};
+    for (int cx : {-1, 0, 1}) {
+        Chunk chunk(ChunkCoord{cx, 0});
+        chunk.fill(BlockType::Stone);
+        for (int y = kFloorTop; y < kChunkHeight; ++y) {
+            for (int z = 0; z < kChunkDepth; ++z) {
+                for (int x = 0; x < kChunkWidth; ++x) {
+                    chunk.set(x, y, z, BlockType::Air);
+                }
+            }
+        }
+        world.insert_chunk(chunk);
+    }
+    for (int wz = 0; wz < kChunkDepth; ++wz) {
+        for (int wx = 4; wx < 20; ++wx) {
+            for (int wy = kFloorTop; wy < 14; ++wy) {
+                REQUIRE(world.set_block_world(wx, wy, wz, BlockType::Water));
+            }
+        }
+        for (int wx = 20; wx < 32; ++wx) {
+            for (int wy = kFloorTop; wy < 14; ++wy) {
+                REQUIRE(world.set_block_world(wx, wy, wz, BlockType::Stone));
+            }
+        }
+    }
+    return world;
+}
+
+}  // namespace
+
+TEST_CASE("Swimming sinks slowly and reports in-water state") {
+    World world = make_swim_world();
+    Player player(Vec3{12.5f, 13.5f, 8.5f});  // feet near the water surface
+    CHECK_FALSE(player.in_water());
+
+    run_steps(player, world, PlayerInput{}, 1);
+    CHECK(player.in_water());
+
+    run_steps(player, world, PlayerInput{}, 59);  // 1 s total, no input
+    CHECK(player.in_water());
+    CHECK(is_near(player.velocity().y, -Player::kSwimSinkSpeed, 0.15f));
+    CHECK(player.position().y < 12.5f);   // sank...
+    CHECK(player.position().y > 10.5f);   // ...but slowly (not terminal fall)
+}
+
+TEST_CASE("Holding jump swims upward out of the water") {
+    World world = make_swim_world();
+    Player player(Vec3{12.5f, 10.0f, 8.5f});  // standing on the lakebed
+    PlayerInput swim;
+    swim.jump = true;
+
+    float max_y = player.position().y;
+    for (int i = 0; i < 90; ++i) {
+        player.step(Player::kFixedStep, swim, world);
+        max_y = player.position().y > max_y ? player.position().y : max_y;
+    }
+    // Rose from the lakebed (10) to at least the surface level (14).
+    CHECK(max_y >= 14.0f);
+}
+
+TEST_CASE("Horizontal movement is slower while swimming") {
+    World world = make_swim_world();
+    Player player(Vec3{12.5f, 12.0f, 8.5f});  // yaw 0: forward is -Z
+    PlayerInput forward;
+    forward.forward = true;
+    run_steps(player, world, forward, 60);  // 1 s
+
+    const float distance = 8.5f - player.position().z;
+    CHECK(is_near(distance, Player::kWalkSpeed * Player::kSwimSpeedFactor, 0.15f));
+}
+
+TEST_CASE("A swimmer can climb out onto a 1-block shore") {
+    World world = make_swim_world();
+    Player player(Vec3{10.5f, 10.0f, 8.5f}, /*yaw=*/90.0f);  // face +X (shore)
+    PlayerInput swim_east;
+    swim_east.forward = true;
+    swim_east.jump = true;
+    // Track the climb-out itself: afterwards the bunny-hopping player may
+    // wander off the fixture's east edge and fall, which is fine.
+    bool reached_shore = false;
+    for (int i = 0; i < 600; ++i) {
+        player.step(Player::kFixedStep, swim_east, world);
+        if (player.position().x > 21.0f && player.position().y > 13.5f) {
+            reached_shore = true;
+        }
+    }
+    CHECK(reached_shore);
+}
+
+TEST_CASE("Falling into water decelerates to the sink speed") {
+    World world = make_swim_world();
+    Player player(Vec3{12.5f, 30.0f, 8.5f});
+    for (int i = 0; i < 600 && !player.in_water(); ++i) {
+        player.step(Player::kFixedStep, PlayerInput{}, world);
+    }
+    REQUIRE(player.in_water());
+    run_steps(player, world, PlayerInput{}, 30);
+    CHECK(player.velocity().y > -3.0f);  // no longer at terminal velocity
+    CHECK(is_near(player.velocity().y, -Player::kSwimSinkSpeed, 0.15f));
+}
+
+TEST_CASE("Flight overrides swimming") {
+    World world = make_swim_world();
+    Player player(Vec3{12.5f, 12.0f, 8.5f});  // inside the water volume
+    player.set_flying(true);
+    run_steps(player, world, PlayerInput{}, 10);
+    CHECK(player.flying());
+    CHECK_FALSE(player.in_water());
+    CHECK(is_near(player.position().y, 12.0f));  // hovering, not sinking
+}
