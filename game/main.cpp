@@ -1,37 +1,47 @@
-// Cubestead - M1 entry point.
+// Cubestead - M2 entry point.
 //
-// Opens a window titled "Cubestead" and flies a free camera around the M1
-// demo chunk: one 16 x 128 x 16 chunk of blocks drawn as a textured,
-// face-culled mesh (stepped grass terrain, pond, dock, tree, hut). The
-// texture is the procedural placeholder atlas generated at runtime; real
-// art arrives in P1. Seeded terrain streaming replaces the demo chunk in M2.
+// Opens a window titled "Cubestead" over a seeded, streamed voxel world:
+// chunks generate and mesh on worker threads around the camera and upload
+// to the GPU on the main thread as they finish; out-of-radius chunks are
+// unloaded so memory stays bounded however far you fly. Only chunks inside
+// the view frustum are drawn. Terrain is a FastNoiseLite heightmap (grass,
+// dirt, stone, sand beaches, water below sea level 48), textured with the
+// runtime-generated placeholder atlas (real art arrives in P1).
 //
 // Controls: mouse look, W/A/S/D move, Space/E up, Q down, Left Shift boost,
-// Esc (or the window close button) quits.
+// Esc (or the window close button) quits. Fly north/south/east/west for a
+// while: new terrain streams in at the edges instead of freezing the view.
 
 #include <algorithm>
 #include <cstdio>
+#include <utility>
 
 #include <raylib.h>
 
 #include "chunk.hpp"
-#include "chunk_renderer.hpp"
+#include "chunk_streamer.hpp"
 #include "fps_counter.hpp"
 #include "free_camera.hpp"
-#include "sample_chunk.hpp"
+#include "frustum.hpp"
 #include "vec3.hpp"
 #include "window.hpp"
+#include "world_renderer.hpp"
+#include "worldgen.hpp"
 
 namespace {
 
 using cubestead::engine::FreeCamera;
 using cubestead::engine::FreeCameraInput;
 using cubestead::engine::FpsCounter;
+using cubestead::engine::Frustum;
 using cubestead::engine::Vec3;
 using cubestead::engine::Window;
 using cubestead::engine::WindowConfig;
-using cubestead::game::Chunk;
-using cubestead::game::ChunkRenderer;
+using cubestead::game::ChunkCoord;
+using cubestead::game::ChunkStreamer;
+using cubestead::game::WorldGenParams;
+using cubestead::game::WorldGenerator;
+using cubestead::game::WorldRenderer;
 
 constexpr float kMouseSensitivity = 0.15f;  // degrees per pixel of mouse movement
 constexpr float kMaxDeltaSeconds = 0.1f;    // ignore huge hitches (e.g. dragging)
@@ -65,6 +75,12 @@ constexpr Color kTextColor{245, 245, 245, 255};
     return input;
 }
 
+[[nodiscard]] ChunkCoord focus_chunk(const FreeCamera& camera) {
+    const Vec3 pos = camera.position();
+    return ChunkCoord{cubestead::game::world_to_chunk_coord(static_cast<int>(pos.x)),
+                      cubestead::game::world_to_chunk_coord(static_cast<int>(pos.z))};
+}
+
 }  // namespace
 
 int main() {
@@ -76,21 +92,24 @@ int main() {
     config.capture_cursor = true;
     Window window(config);
 
-    // The world: one demo chunk at the origin, meshed and uploaded to the
-    // GPU here on the main thread (RAII: unloaded when it goes out of scope).
-    const Chunk demo_chunk = cubestead::game::make_demo_chunk();
-    const ChunkRenderer chunk_renderer(demo_chunk);
+    // Declaration order matters for teardown (reverse destruction order):
+    // the streamer/workers die first (pure CPU data), then the renderer
+    // unloads GPU meshes while the window is still open, then the window.
+    WorldRenderer renderer;
 
-    // Start south-east of and above the chunk, looking north-west at its
-    // centre (yaw -45, pitched down ~23 degrees).
-    FreeCamera camera(Vec3{27.0f, 77.0f, 27.0f}, /*yaw=*/-45.0f, /*pitch=*/-23.0f);
+    WorldGenParams params{};  // seed 1337, sea level 48 (PRD defaults)
+    ChunkStreamer streamer(params, /*render_radius_chunks=*/4);
+
+    // Spawn above the origin, looking north over the incoming terrain.
+    const WorldGenerator preview(params);
+    const float spawn_y =
+        static_cast<float>(preview.terrain_height(8, 8)) + 18.0f;
+    FreeCamera camera(Vec3{8.0f, spawn_y, 30.0f}, /*yaw=*/0.0f, /*pitch=*/-28.0f);
     FpsCounter fps;
 
-    char stats_text[128];
-    std::snprintf(stats_text, sizeof(stats_text),
-                  "Chunk (0,0): %zu faces, %zu vertices, %zu sub-meshes",
-                  chunk_renderer.face_count(), chunk_renderer.vertex_count(),
-                  chunk_renderer.submesh_count());
+    const std::size_t wanted_chunks =
+        static_cast<std::size_t>((2 * streamer.render_radius() + 1) *
+                                 (2 * streamer.render_radius() + 1));
 
     while (!window.should_close()) {
         const float delta = std::min(GetFrameTime(), kMaxDeltaSeconds);
@@ -101,17 +120,39 @@ int main() {
         camera.update(read_input(), delta);
         fps.add_frame(delta);
 
+        // Stream chunks around the camera: submit missing work, free the
+        // GPU meshes of evicted chunks, upload whatever workers finished.
+        cubestead::game::StreamerUpdate streamed = streamer.update(focus_chunk(camera));
+        for (const ChunkCoord coord : streamed.unloaded) {
+            renderer.remove_chunk(coord);
+        }
+        for (auto& harvested : streamed.ready) {
+            renderer.upload_chunk(harvested.coord, std::move(harvested.mesh));
+        }
+
+        const float aspect = static_cast<float>(window.width()) /
+                             static_cast<float>(window.height());
+        const Frustum frustum = Frustum::from_camera(
+            camera.position(), camera.forward(), camera.right(), camera.up(),
+            camera.fov_degrees(), aspect, /*near_plane=*/0.5f, /*far_plane=*/220.0f);
+
         window.begin_frame(kSkyColor);
         BeginMode3D(to_raylib_camera(camera));
-        chunk_renderer.draw();
+        renderer.draw(frustum);
         EndMode3D();
 
+        char stats_text[160];
+        std::snprintf(stats_text, sizeof(stats_text),
+                      "Chunks %zu/%zu drawn %zu, faces %zu, loading %zu",
+                      renderer.chunk_count(), wanted_chunks,
+                      renderer.last_drawn_count(), renderer.total_faces(),
+                      streamer.inflight_count());
         DrawText(fps.format().c_str(), 12, 12, 20, kTextColor);
         DrawText(stats_text, 12, 36, 16, kTextColor);
-        DrawText("Cubestead (M1) - WASD move, Space/E up, Q down, Shift boost, "
-                 "Esc quit",
+        DrawText("Cubestead (M2) seed 1337 - WASD move, Space/E up, Q down, "
+                 "Shift boost, Esc quit",
                  12, window.height() - 28, 16, kTextColor);
         window.end_frame();
     }
     return 0;
-}  // ~ChunkRenderer() and ~Window() unload GPU resources here (RAII).
+}  // ~ChunkStreamer, ~WorldRenderer, ~Window unload in that order (RAII).
