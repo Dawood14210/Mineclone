@@ -32,7 +32,8 @@
 // 1-9 or mouse wheel picks the block to place from the 9-slot hotbar,
 // E opens the inventory to assign any block to the selected slot,
 // F toggles creative flight (Space up / Left Ctrl down while flying,
-// Shift boosts), Esc pauses, Esc on the title menu (or the window
+// Shift boosts). In water you sink slowly; hold Space to swim up.
+// Esc pauses, Esc on the title menu (or the window
 // close button) quits.
 // (The M0-M2 free-fly camera is retired for now; creative flight is a
 // P2 feature.)
@@ -805,7 +806,10 @@ int main() {
             const char* move_state =
                 session->player.flying()
                     ? "flying"
-                    : (session->player.on_ground() ? "grounded" : "airborne");
+                    : (session->player.in_water()
+                           ? "swimming"
+                           : (session->player.on_ground() ? "grounded"
+                                                          : "airborne"));
             char player_text[192];
             std::snprintf(player_text, sizeof(player_text),
                           "Pos %.1f %.1f %.1f  %s  speed %.1f%s", pos.x, pos.y, pos.z,

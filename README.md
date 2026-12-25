@@ -12,7 +12,8 @@ ambient occlusion; and break/place/footstep sounds are synthesized procedurally 
 The first P2 extra is in: press E for the inventory picker, which assigns any block to the
 currently selected hotbar slot (the arrangement is saved with the world). F toggles creative
 flight (Space up / Left Ctrl down, Shift boosts; still collides with blocks, ignores gravity,
-and is not persisted — loading a save always starts grounded).
+and is not persisted — loading a save always starts grounded). Swimming works too: you sink
+slowly in water and hold Space to swim up (and out onto a 1-block shore).
 Chunks (16 × 128 × 16) generate and mesh on worker threads around you, upload on the main thread,
 and unload out of radius so memory stays bounded. The player is a 0.6 × 1.8 × 0.6 box with gravity,
 jumping, and sprinting, collided against the voxel grid at a fixed 60 Hz physics step — including
@@ -91,6 +92,7 @@ for now; creative flight is a later P2 extra.)
 | Mouse wheel | Cycle the hotbar selection (wraps around) |
 | `E` | Inventory: assign the clicked block to the selected hotbar slot |
 | `F` | Toggle creative flight (Space up / Left Ctrl down, Shift boosts) |
+| `Space` (in water) | Swim up (release to sink slowly) |
 | `Esc` | Pause menu (in game) / quit (on the title menu) |
 | Window close button | Quit (auto-saves unsaved edits) |
 
