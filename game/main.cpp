@@ -60,6 +60,7 @@
 #include "block.hpp"
 #include "chunk.hpp"
 #include "clouds.hpp"
+#include "ambient.hpp"
 #include "particles.hpp"
 #include "day_cycle.hpp"
 #include "chunk_streamer.hpp"
@@ -242,6 +243,7 @@ struct Session {
     DayCycle day_cycle;  // sun phase (P2), restored from the save
     float cloud_drift_cells = 0.0f;  // cloud pattern offset (P2 extra)
     cubestead::game::ParticleSystem particles;  // debris bursts (P2 extra)
+    cubestead::game::AmbientDirector ambient;   // soundscape (P2 extra)
     int seed = 1337;
     std::string world_name = "My World";
     bool unsaved_edits = false;
@@ -747,6 +749,34 @@ int main() {
         feedback_text = "You drowned - back on dry land.";
     };
 
+    // Ambient soundscape (P2 extra): wind rises with altitude/speed,
+    // water laps when in or beside water, birdsong by day; submersion
+    // muffles it all via the director.
+    const auto apply_ambient = [&session, &sfx](float dt) {
+        const Vec3 pos = session->player.position();
+        const Vec3 vel = session->player.velocity();
+        const float speed =
+            std::sqrt(vel.x * vel.x + vel.y * vel.y + vel.z * vel.z);
+        const float altitude =
+            std::clamp((pos.y - 50.0f) / 70.0f, 0.0f, 1.0f);
+        const float speed01 = std::clamp(speed / 10.0f, 0.0f, 1.0f);
+        cubestead::game::AmbientState state{};
+        state.daylight = session->day_cycle.daylight();
+        state.wind_base =
+            std::clamp(0.15f + altitude * 0.65f + speed01 * 0.2f, 0.0f, 1.0f);
+        state.near_water =
+            session->player.in_water() || session->player.eye_submerged();
+        state.submerged = session->player.eye_submerged();
+        const cubestead::game::AmbientLevels levels =
+            session->ambient.update(dt, state);
+        sfx.set_wind_volume(levels.wind_volume);
+        sfx.set_water_volume(levels.water_volume);
+        if (levels.chirp_now) {
+            sfx.play_chirp();
+        }
+        sfx.update_ambient();
+    };
+
     const auto service_streamer = [&session]() {
         cubestead::game::StreamerUpdate streamed =
             session->streamer.update(focus_chunk(session->player));
@@ -804,6 +834,7 @@ int main() {
             session->player.add_rotation(delta * 3.0f, 0.0f);
             session->cloud_drift_cells +=
                 delta * cubestead::game::kCloudDriftCellsPerSecond;
+            apply_ambient(delta);
             service_streamer();
             handle_field_input(focused_field, name_text, seed_text);
             if (IsKeyPressed(KEY_ESCAPE)) {
@@ -851,6 +882,7 @@ int main() {
                 session->cloud_drift_cells +=
                     delta * cubestead::game::kCloudDriftCellsPerSecond;
                 session->particles.update(delta);
+                apply_ambient(delta);
 
                 // Footsteps: every ~2.2 blocks travelled while grounded.
                 const Vec3 feet_now = session->player.position();

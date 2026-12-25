@@ -25,7 +25,9 @@ are sorted face-by-face back-to-front, so overlapping translucency blends correc
 specks in the block's own colours. Diving underwater brings murk (short sight range into deep
 blue) and a breath meter — 10 bubbles over the hotbar drain while your eyes are under;
 holding your breath past empty costs health (hearts appear when hurt), and drowning
-respawns you on the surface above where you went down.
+respawns you on the surface above where you went down. A procedural soundscape fills the air: wind that rises with
+altitude and speed, water lapping when you wade or dive, and random birdsong by day
+(all muffled underwater).
 Chunks (16 × 128 × 16) generate and mesh on worker threads around you, upload on the main thread,
 and unload out of radius so memory stays bounded. The player is a 0.6 × 1.8 × 0.6 box with gravity,
 jumping, and sprinting, collided against the voxel grid at a fixed 60 Hz physics step — including
@@ -124,6 +126,7 @@ with unsaved edits. (The old free-fly camera is retired.)
   `transparent_sort` (per-face back-to-front ordering for the transparent pass),
   `clouds` (deterministic seeded cloud-layer pattern + run-merged box meshing),
   `particles` (block break/place debris bursts: deterministic spawner + simulation),
+  `ambient` (soundscape director: wind/water bed levels + birdsong scheduling),
   `lighting` (two-channel sky/block-light flood fill over the snapshot, folded into the
   mesher's vertex colours),
   `worldgen` (seeded FastNoiseLite heightmap terrain with cave worms and hashed tree placement),
@@ -133,7 +136,7 @@ with unsaved edits. (The old free-fly camera is retired.)
   eye, break/place rules including no-placing-inside-the-player, and which chunks an edit affects),
   `hotbar` (the 9-slot hotbar: keys 1–9, wheel, and inventory reassignment), `save` (the binary world
   save: name, seed, player transform, hotbar slot, settings, and every edited chunk — the format
-  is documented in the header), `sfx` (procedural break/place/footstep sounds as filtered-noise
+  is documented in the header), `sfx` (procedural break/place/footstep sounds plus seamless wind/water ambience loops and birdsong chirps, all synthesized (filtered noise / swept sine)
   bursts — app build only), `sample_chunk` (the handcrafted M1 demo chunk, now only a mesher test fixture),
   `world_renderer` (shared atlas texture/material, per-chunk GPU meshes, frustum-culled draws in an
   opaque pass plus a blended transparent pass sorted per-face back-to-front — app build only), and `main.cpp`
