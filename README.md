@@ -20,7 +20,21 @@ via E) is a light source: place it to light caves and rooms — sky light and la
 flood-fill through the world, so shaded areas, overhangs, and underground tunnels fall dark
 while glowstone pools brighten their surroundings. Movement is interpolated between the fixed 60 Hz physics steps,
 so the view glides smoothly at any refresh rate. Transparent blocks (water, glass, leaves)
-are sorted face-by-face back-to-front, so overlapping translucency blends correctly.
+are sorted face-by-face back-to-front, so overlapping translucency blends correctly. Blocky clouds drift across the sky far overhead
+(purely decorative; they take the day/night tint like everything else). Breaking and placing blocks kicks up a burst of coloured debris
+specks in the block's own colours. Diving underwater brings murk (short sight range into deep
+blue) and a breath meter — 10 bubbles over the hotbar drain while your eyes are under;
+holding your breath past empty costs health (hearts appear when hurt), and drowning
+respawns you on the surface above where you went down. A procedural soundscape fills the air: wind that rises with
+altitude and speed, water lapping when you wade or dive, and random birdsong by day
+(all muffled underwater). Sprinting widens the view a touch, and hard landings dip the
+camera, kick up dust, and thud — falls past ~3 blocks hurt, so watch the drop. The sky itself comes alive: a sun (warm disc with a halo) arcs from dawn
+to dusk, the moon rides opposite it, and the seeded star field fades in after dark. The selected block rides in your hand at the bottom-right of the
+view — bobbing as you walk and chopping on every break and place. Breaking is now hold-to-mine: keep the left button
+down and cracks spider across the block (with a tick per stage) until it gives — leaves
+and glass break nearly instantly, stone takes a moment, and holding tunnels onward
+through soft rows block by block.
+Weather rolls in on its own: clear spells give way to rain that eases in and out (40–110 s after opening a world, then 35–90 s of rain and 60–180 s of clear), greying and dimming the sky, with falling streaks and a hiss bed — muffled under roofs, and the drops only show against open sky.
 Chunks (16 × 128 × 16) generate and mesh on worker threads around you, upload on the main thread,
 and unload out of radius so memory stays bounded. The player is a 0.6 × 1.8 × 0.6 box with gravity,
 jumping, and sprinting, collided against the voxel grid at a fixed 60 Hz physics step — including
@@ -93,7 +107,7 @@ with unsaved edits. (The old free-fly camera is retired.)
 | `W` / `A` / `S` / `D` | Walk forward / left / back / right |
 | `Space` | Jump |
 | Left `Shift` | Sprint (1.8× speed) |
-| Left mouse button | Break the highlighted block |
+| Left mouse button | Break the highlighted block (hold to mine; cracks show progress) |
 | Right mouse button | Place the selected block against the highlighted face |
 | `1`–`9` | Select hotbar slot 1–9 |
 | Mouse wheel | Cycle the hotbar selection (wraps around) |
@@ -109,7 +123,7 @@ with unsaved edits. (The old free-fly camera is retired.)
   (yaw/pitch free-fly camera), `fps_counter` (smoothed FPS for the HUD), `vec3` (small vector maths),
   `job_system` (thread pool with futures), `frustum` (camera frustum planes for culling), and
   `voxel_raycast` (DDA grid traversal for targeting blocks), and `day_cycle` (sun phase to
-  sky colour/light tint maths for the day-night cycle).
+  sky colour/light tint maths for the day-night cycle, sun/moon direction, and the deterministic star field).
 - `game/` — Cubestead itself, built as the platform-independent `cubestead_game` library plus the
   app-only raylib glue: `block` (block types/properties), `chunk` (16 × 128 × 16 block storage and
   world/chunk coordinate conversion), `atlas` (procedural 128 × 128 placeholder atlas: twelve
@@ -117,6 +131,11 @@ with unsaved edits. (The old free-fly camera is retired.)
   vertex colours, transparent blocks split into a second pass, submeshes split before raylib's
   65,536-vertex limit), `chunk_snapshot` (centre chunk + neighbour halo, the mesher input),
   `transparent_sort` (per-face back-to-front ordering for the transparent pass),
+  `clouds` (deterministic seeded cloud-layer pattern + run-merged box meshing),
+  `particles` (block break/place debris bursts: deterministic spawner + simulation),
+  `ambient` (soundscape director: wind/water bed levels + birdsong scheduling),
+  `viewmodel` (held-block walk bob, idle sway, and chop-swing animation),
+  `mining` (hold-to-mine progress tracker + per-block hardness),
   `lighting` (two-channel sky/block-light flood fill over the snapshot, folded into the
   mesher's vertex colours),
   `worldgen` (seeded FastNoiseLite heightmap terrain with cave worms and hashed tree placement),
@@ -126,7 +145,7 @@ with unsaved edits. (The old free-fly camera is retired.)
   eye, break/place rules including no-placing-inside-the-player, and which chunks an edit affects),
   `hotbar` (the 9-slot hotbar: keys 1–9, wheel, and inventory reassignment), `save` (the binary world
   save: name, seed, player transform, hotbar slot, settings, and every edited chunk — the format
-  is documented in the header), `sfx` (procedural break/place/footstep sounds as filtered-noise
+  is documented in the header), `sfx` (procedural break/place/footstep sounds plus seamless wind/water ambience loops and birdsong chirps, all synthesized (filtered noise / swept sine)
   bursts — app build only), `sample_chunk` (the handcrafted M1 demo chunk, now only a mesher test fixture),
   `world_renderer` (shared atlas texture/material, per-chunk GPU meshes, frustum-culled draws in an
   opaque pass plus a blended transparent pass sorted per-face back-to-front — app build only), and `main.cpp`

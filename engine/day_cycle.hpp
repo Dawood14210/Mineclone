@@ -9,6 +9,16 @@
 // 0.75 = midnight. Sun elevation is sin(2*pi*phase). A full cycle takes
 // kDayLengthSeconds of game time (advanced by the app, frozen while
 // paused/inventory is open).
+//
+// Sky bodies (P2 extra): sun_direction()/moon_direction() give unit
+// vectors for the sun/moon billboards, and star_directions() returns a
+// deterministic fibonacci-sphere star field (seeded per world by the app).
+
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+#include "vec3.hpp"
 
 namespace cubestead::engine {
 
@@ -32,6 +42,11 @@ public:
     [[nodiscard]] float sun_elevation() const noexcept;  // -1..1
     [[nodiscard]] float daylight() const noexcept;       // 0 night .. 1 noon
 
+    // Unit vectors toward the sun/moon (moon is exactly opposite).
+    // Sunrise in +X, noon overheadish, sunset -X, midnight below.
+    [[nodiscard]] Vec3 sun_direction() const noexcept;
+    [[nodiscard]] Vec3 moon_direction() const noexcept;
+
     [[nodiscard]] SkyColor sky_color() const noexcept;
     [[nodiscard]] SkyColor sun_tint() const noexcept;
 
@@ -39,5 +54,10 @@ public:
     [[nodiscard]] int hour_of_day() const noexcept;    // 0..23
     [[nodiscard]] int minute_of_day() const noexcept;  // 0..59
 };
+
+// Deterministic star directions (unit vectors, fibonacci sphere with a
+// hashed per-star azimuth jitter). Same (count, seed) -> same field.
+[[nodiscard]] std::vector<Vec3> star_directions(std::size_t count,
+                                                std::uint32_t seed);
 
 }  // namespace cubestead::engine

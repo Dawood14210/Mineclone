@@ -87,7 +87,8 @@ void Player::snap_render_state() noexcept {
 
 Player::RenderPose Player::render_pose(float alpha) const noexcept {
     const float a = std::clamp(alpha, 0.0f, 1.0f);
-    const Vec3 feet = prev_position_ + (position_ - prev_position_) * a;
+    const Vec3 feet = prev_position_ + (position_ - prev_position_) * a +
+                      Vec3{0.0f, dip_, 0.0f};  // landing dip (visual)
 
     // Shortest-arc yaw blend (both yaws are wrapped to [-180, 180), so
     // the difference lies in (-360, 360) and +540 keeps fmod positive).
@@ -122,6 +123,72 @@ void Player::set_position(Vec3 feet_position) noexcept {
     snap_render_state();  // a teleport opens no interpolation bracket
 }
 
+void Player::damage(float amount) noexcept {
+    if (amount > 0.0f) {
+        health_ = std::max(0.0f, health_ - amount);
+    }
+}
+
+void Player::respawn_at(Vec3 feet_position) noexcept {
+    set_position(feet_position);
+    health_ = kMaxHealth;
+    air_seconds_ = kMaxAirSeconds;
+    drown_accum_ = 0.0f;
+    eye_submerged_ = false;
+    death_cause_ = DeathCause::None;
+    dip_ = 0.0f;
+    dip_velocity_ = 0.0f;
+    landing_impact_ = 0.0f;
+    fov_kick_ = 0.0f;
+}
+
+float Player::render_fov_degrees() const noexcept {
+    return std::clamp(look_.fov_degrees() + fov_kick_, 1.0f, 175.0f);
+}
+
+float Player::consume_landing_impact() noexcept {
+    const float impact = landing_impact_;
+    landing_impact_ = 0.0f;
+    return impact;
+}
+
+void Player::register_landing(float impact_speed) noexcept {
+    landing_impact_ = std::max(landing_impact_, impact_speed);
+    dip_velocity_ -= impact_speed * 0.22f;  // camera-dip impulse
+    if (impact_speed > kSafeLandingSpeed) {
+        health_ = std::max(0.0f, health_ -
+                                     (impact_speed - kSafeLandingSpeed) *
+                                         kFallDamageScale);
+        if (health_ <= 0.0f) {
+            death_cause_ = DeathCause::Fall;
+        }
+    }
+}
+
+void Player::update_breathing(float dt, const World& world) {
+    const int bx = static_cast<int>(std::floor(position_.x));
+    const int by = static_cast<int>(std::floor(position_.y + kEyeHeight));
+    const int bz = static_cast<int>(std::floor(position_.z));
+    eye_submerged_ = world.block_at_world(bx, by, bz) == BlockType::Water;
+    if (eye_submerged_) {
+        air_seconds_ = std::max(0.0f, air_seconds_ - dt);
+        if (air_seconds_ <= 0.0f) {
+            drown_accum_ += dt;
+            while (drown_accum_ >= 0.5f) {  // 1 hp per half second held
+                drown_accum_ -= 0.5f;
+                health_ = std::max(0.0f, health_ - 1.0f);
+                if (health_ <= 0.0f) {
+                    death_cause_ = DeathCause::Drowning;
+                }
+            }
+        }
+    } else {
+        air_seconds_ =
+            std::min(kMaxAirSeconds, air_seconds_ + dt * kAirRefillRate);
+        drown_accum_ = 0.0f;
+    }
+}
+
 void Player::step(float dt, const PlayerInput& input, const World& world) {
     if (!(dt > 0.0f) || !std::isfinite(dt)) {
         return;
@@ -134,6 +201,7 @@ void Player::step(float dt, const PlayerInput& input, const World& world) {
 
     // Water check at the pre-move position (flight overrides swimming).
     in_water_ = !flying_ && overlaps_water(world, bounds_min(), bounds_max());
+    update_breathing(dt, world);
 
     // --- Horizontal wish direction (yaw-relative, pitch ignored) ---------
     const Vec3 fwd = look_.forward();
@@ -253,6 +321,7 @@ void Player::step(float dt, const PlayerInput& input, const World& world) {
     }
 
     // Y axis
+    const float vy_before = velocity_.y;  // for landing registration
     position_.y += velocity_.y * dt;
     {
         const std::vector<BlockPos> solids =
@@ -268,6 +337,11 @@ void Player::step(float dt, const PlayerInput& input, const World& world) {
                 position_.y = top;
                 velocity_.y = 0.0f;
                 on_ground_ = true;
+                // Standing contact has vy ~ -0.5; a real landing is far
+                // faster. Flight ignores landings entirely.
+                if (!flying_ && vy_before < -5.0f) {
+                    register_landing(-vy_before);
+                }
             } else if (velocity_.y > 0.0f) {
                 float bottom = static_cast<float>(solids.front().y);
                 for (const BlockPos& block : solids) {
@@ -280,6 +354,20 @@ void Player::step(float dt, const PlayerInput& input, const World& world) {
             }
         }
     }
+
+    // Sprint FOV kick: ease toward the bonus while sprint input actually
+    // moves the player, back to zero otherwise.
+    const float h_speed = std::sqrt(velocity_.x * velocity_.x +
+                                    velocity_.z * velocity_.z);
+    const float kick_target =
+        (input.sprint && h_speed > 1.0f) ? kSprintFovKickDegrees : 0.0f;
+    fov_kick_ += (kick_target - fov_kick_) * std::min(1.0f, 8.0f * dt);
+
+    // Landing-dip spring (visual only; render_pose applies the offset).
+    dip_velocity_ +=
+        (-kDipStiffness * dip_ - kDipDamping * dip_velocity_) * dt;
+    dip_ += dip_velocity_ * dt;
+    dip_ = std::clamp(dip_, -0.4f, 0.05f);
 
     look_.set_position(eye_position());
 }

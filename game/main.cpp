@@ -55,9 +55,17 @@
 #include <utility>
 
 #include <raylib.h>
+#include <rlgl.h>
 
 #include "block.hpp"
 #include "chunk.hpp"
+#include "clouds.hpp"
+#include "ambient.hpp"
+#include "atlas.hpp"
+#include "mining.hpp"
+#include "weather.hpp"
+#include "particles.hpp"
+#include "viewmodel.hpp"
 #include "day_cycle.hpp"
 #include "chunk_streamer.hpp"
 #include "editing.hpp"
@@ -138,6 +146,17 @@ enum class PauseAction { None, Resume, Save, SaveAndTitle };
     return Color{static_cast<unsigned char>(std::lround(color.r * 255.0f)),
                  static_cast<unsigned char>(std::lround(color.g * 255.0f)),
                  static_cast<unsigned char>(std::lround(color.b * 255.0f)), 255};
+}
+
+// Clear colour when the camera is underwater: the day sky blended 80%
+// toward deep lake blue. (raylib 6.0 exposes no fog API; the murk comes
+// from this clear colour + the short underwater far plane + an overlay.)
+[[nodiscard]] SkyColor underwater_sky(const SkyColor& sky) noexcept {
+    const SkyColor deep{0.05f, 0.19f, 0.38f};
+    const float mix = 0.8f;
+    return SkyColor{sky.r + (deep.r - sky.r) * mix,
+                    sky.g + (deep.g - sky.g) * mix,
+                    sky.b + (deep.b - sky.b) * mix};
 }
 
 [[nodiscard]] PlayerInput read_input() {
@@ -226,6 +245,13 @@ struct Session {
     Player player;
     Hotbar hotbar;
     DayCycle day_cycle;  // sun phase (P2), restored from the save
+    float cloud_drift_cells = 0.0f;  // cloud pattern offset (P2 extra)
+    cubestead::game::ParticleSystem particles;  // debris bursts (P2 extra)
+    cubestead::game::AmbientDirector ambient;   // soundscape (P2 extra)
+    std::vector<cubestead::engine::Vec3> stars;  // night sky (P2 extra)
+    cubestead::game::ViewmodelAnimator viewmodel;  // held block (P2 extra)
+    cubestead::game::MiningTracker mining;         // hold-to-mine (P2 extra)
+    cubestead::game::WeatherDirector weather;      // rain cycle (P2 extra)
     int seed = 1337;
     std::string world_name = "My World";
     bool unsaved_edits = false;
@@ -236,6 +262,8 @@ Session::Session(int seed_value, const std::optional<SaveData>& load_data,
     : streamer(make_params(seed_value), settings.render_radius),
       player(make_player(seed_value, load_data)),
       seed(seed_value) {
+    stars = cubestead::engine::star_directions(
+        700, static_cast<std::uint32_t>(seed_value));
     if (load_data) {
         world_name = load_data->world_name;
         streamer.set_edited_chunks(load_data->edited_chunks);
@@ -592,6 +620,355 @@ void handle_field_input(TextField focused, std::string& name_text,
 
 }  // namespace
 
+namespace {
+
+// Drifting cloud layer (P2 extra): rebuilds the pure-logic triangles
+// around the camera and submits them as one translucent batch. Depth
+// test stays on (terrain occludes clouds), depth write off; the
+// day/night tint multiplies the baked face shading like the world
+// passes. Call between BeginMode3D/EndMode3D.
+// Block debris particles (P2 extra): camera-facing quads (billboards)
+// on the render pose's right/up axes, day/night tint folded into the
+// baked colours, alpha fading with each particle's remaining life.
+// Sun, moon, and stars (P2 extra): billboard quads on the celestial
+// sphere around the eye, faded by sun elevation/daylight. Depth test
+// stays on (terrain occludes the horizon skyline), depth write off,
+// drawn before clouds so they drift over the sun. The sun disc takes
+// the day/night tint (warm at the horizon); the moon is self-lit pale;
+// stars twinkle gently. Call between BeginMode3D/EndMode3D.
+void draw_sky_bodies(const cubestead::engine::Vec3& eye,
+                     const cubestead::engine::Vec3& right,
+                     const cubestead::engine::Vec3& up,
+                     const std::vector<cubestead::engine::Vec3>& stars,
+                     const cubestead::engine::DayCycle& cycle,
+                     const Color& tint, float time_seconds) {
+    const float elevation = cycle.sun_elevation();
+    const float sun_alpha =
+        std::clamp((elevation + 0.08f) / 0.25f, 0.0f, 1.0f);
+    const float moon_alpha =
+        std::clamp((-elevation + 0.08f) / 0.25f, 0.0f, 1.0f) * 0.9f;
+    const float star_alpha =
+        std::clamp(1.0f - cycle.daylight() * 1.6f, 0.0f, 1.0f);
+    if (sun_alpha <= 0.0f && moon_alpha <= 0.0f && star_alpha <= 0.0f) {
+        return;
+    }
+
+    const auto mul = [](unsigned char a, unsigned char b) {
+        return static_cast<unsigned char>(
+            (static_cast<unsigned>(a) * static_cast<unsigned>(b)) / 255u);
+    };
+    const auto quad = [&](const cubestead::engine::Vec3& centre, float half,
+                          unsigned char r, unsigned char g, unsigned char b,
+                          unsigned char a) {
+        const cubestead::engine::Vec3 bl = centre - right * half - up * half;
+        const cubestead::engine::Vec3 br = centre + right * half - up * half;
+        const cubestead::engine::Vec3 tr = centre + right * half + up * half;
+        const cubestead::engine::Vec3 tl = centre - right * half + up * half;
+        rlColor4ub(r, g, b, a);
+        rlVertex3f(bl.x, bl.y, bl.z);
+        rlVertex3f(br.x, br.y, br.z);
+        rlVertex3f(tr.x, tr.y, tr.z);
+        rlVertex3f(bl.x, bl.y, bl.z);
+        rlVertex3f(tr.x, tr.y, tr.z);
+        rlVertex3f(tl.x, tl.y, tl.z);
+    };
+
+    BeginBlendMode(BLEND_ALPHA);
+    rlDisableDepthMask();
+    rlSetTexture(0);
+    rlBegin(RL_TRIANGLES);
+    if (sun_alpha > 0.0f) {
+        const cubestead::engine::Vec3 centre =
+            eye + cycle.sun_direction() * 190.0f;
+        const unsigned char disc_a =
+            static_cast<unsigned char>(sun_alpha * 255.0f);
+        // Wide faint halo under the bright disc.
+        quad(centre, 21.0f, mul(255, tint.r), mul(214, tint.g),
+             mul(140, tint.b),
+             static_cast<unsigned char>(static_cast<float>(disc_a) * 0.16f));
+        quad(centre, 11.0f, mul(255, tint.r), mul(244, tint.g),
+             mul(214, tint.b), disc_a);
+    }
+    if (moon_alpha > 0.0f) {
+        const cubestead::engine::Vec3 centre =
+            eye + cycle.moon_direction() * 190.0f;
+        quad(centre, 6.0f, 222, 230, 244,
+             static_cast<unsigned char>(moon_alpha * 255.0f));
+    }
+    if (star_alpha > 0.0f) {
+        for (std::size_t i = 0; i < stars.size(); ++i) {
+            const cubestead::engine::Vec3& dir = stars[i];
+            if (dir.y < 0.03f) {
+                continue;  // below the horizon: terrain/void would show it
+            }
+            std::uint32_t h =
+                static_cast<std::uint32_t>(i + 1u) * 2654435761u;
+            h ^= h >> 13u;
+            h *= 1274126177u;
+            h ^= h >> 16u;
+            const float twinkle =
+                0.55f + 0.45f * std::sin(time_seconds *
+                                             (1.2f + static_cast<float>(h % 1000u) / 500.0f) +
+                                         static_cast<float>(h % 6283u) / 100.0f);
+            const float half = 0.55f + static_cast<float>(h % 100u) / 130.0f;
+            quad(eye + dir * 195.0f, half, 232, 238, 255,
+                 static_cast<unsigned char>(255.0f * star_alpha * twinkle));
+        }
+    }
+    rlEnd();
+    rlEnableDepthMask();
+    EndBlendMode();
+}
+
+// Held-block viewmodel (P2 extra): the selected hotbar block as a small
+// textured cube riding the bottom-right of the camera (walk bob + chop
+// swing from ViewmodelAnimator). Depth test/write off so it never clips
+// into walls — the HUD is a separate 2D pass drawn afterwards. Face
+// UVs/shading mirror the mesher (top brightest, side art upright);
+// corners wind outward in the right-handed (right, up', -forward')
+// basis with the swing rotated about camera-right.
+// Mining crack overlay (P2 extra): a slightly inflated cube around the
+// targeted block textured with the current crack stage (sub-rect of the
+// strip). Depth test on (hugs the block faces), depth write off.
+void draw_crack_overlay(unsigned int texture_id, int block_x, int block_y,
+                        int block_z, int stage) {
+    const float cx = static_cast<float>(block_x) + 0.5f;
+    const float cy = static_cast<float>(block_y) + 0.5f;
+    const float cz = static_cast<float>(block_z) + 0.5f;
+    constexpr float kHalf = 0.505f;
+    const auto corner = [&cx, &cy, &cz](float sx, float sy, float sz) {
+        return Vec3{cx + sx * kHalf, cy + sy * kHalf, cz + sz * kHalf};
+    };
+    const float u0 = static_cast<float>(stage) / 10.0f;
+    const float u1 = static_cast<float>(stage + 1) / 10.0f;
+    const auto face = [&](const Vec3& c0, const Vec3& c1, const Vec3& c2,
+                          const Vec3& c3) {
+        const Vec3 corners[4] = {c0, c1, c2, c3};
+        const float uvs[4][2] = {{u0, 0.0f}, {u1, 0.0f}, {u1, 1.0f}, {u0, 1.0f}};
+        const int order[6] = {0, 1, 2, 0, 2, 3};
+        for (const int idx : order) {
+            rlTexCoord2f(uvs[idx][0], uvs[idx][1]);
+            rlVertex3f(corners[idx].x, corners[idx].y, corners[idx].z);
+        }
+    };
+
+    BeginBlendMode(BLEND_ALPHA);
+    rlDisableDepthMask();
+    rlSetTexture(texture_id);
+    rlBegin(RL_TRIANGLES);
+    rlColor4ub(255, 255, 255, 255);
+    face(corner(-1, 1, -1), corner(-1, 1, 1), corner(1, 1, 1),
+         corner(1, 1, -1));  // top
+    face(corner(-1, -1, -1), corner(1, -1, -1), corner(1, -1, 1),
+         corner(-1, -1, 1));  // bottom
+    face(corner(-1, -1, 1), corner(1, -1, 1), corner(1, 1, 1),
+         corner(-1, 1, 1));  // +Z
+    face(corner(1, -1, -1), corner(-1, -1, -1), corner(-1, 1, -1),
+         corner(1, 1, -1));  // -Z
+    face(corner(1, -1, 1), corner(1, -1, -1), corner(1, 1, -1),
+         corner(1, 1, 1));  // +X
+    face(corner(-1, -1, -1), corner(-1, -1, 1), corner(-1, 1, 1),
+         corner(-1, 1, -1));  // -X
+    rlEnd();
+    rlSetTexture(0);
+    rlEnableDepthMask();
+    EndBlendMode();
+}
+
+void draw_viewmodel(cubestead::game::BlockType block, unsigned int texture_id,
+                    const cubestead::engine::Vec3& eye,
+                    const cubestead::engine::Vec3& right,
+                    const cubestead::engine::Vec3& up,
+                    const cubestead::engine::Vec3& forward,
+                    const cubestead::game::ViewmodelPose& vm,
+                    const Color& tint) {
+    const Vec3 centre = eye + right * (vm.right_offset + vm.bob_right) +
+                        up * (vm.down_offset + vm.bob_up) +
+                        forward * (vm.forward_offset + vm.swing_forward);
+    const float angle = vm.swing_angle_degrees * (3.14159265f / 180.0f);
+    const float cos_a = std::cos(angle);
+    const float sin_a = std::sin(angle);
+    const Vec3 up_rot = up * cos_a + forward * sin_a;
+    const Vec3 neg_fwd = (forward * cos_a - up * sin_a) * -1.0f;
+    constexpr float kHalf = 0.16f;
+    const auto corner = [&centre, &right, &up_rot, &neg_fwd](float sx, float sy,
+                                                             float sz) {
+        return centre + right * (sx * kHalf) + up_rot * (sy * kHalf) +
+               neg_fwd * (sz * kHalf);
+    };
+    const auto mul = [](unsigned char a, unsigned char b) {
+        return static_cast<unsigned char>(
+            (static_cast<unsigned>(a) * static_cast<unsigned>(b)) / 255u);
+    };
+    const cubestead::game::UvRect rect_top = cubestead::game::tile_uv_rect(
+        cubestead::game::tile_for_face(block, cubestead::game::Face::Top));
+    const cubestead::game::UvRect rect_bottom = cubestead::game::tile_uv_rect(
+        cubestead::game::tile_for_face(block, cubestead::game::Face::Bottom));
+    const cubestead::game::UvRect rect_side = cubestead::game::tile_uv_rect(
+        cubestead::game::tile_for_face(block, cubestead::game::Face::North));
+    const auto face = [&](const Vec3& c0, const Vec3& c1, const Vec3& c2,
+                          const Vec3& c3, const cubestead::game::UvRect& rect,
+                          const float uvs[4][2], float shade) {
+        rlColor4ub(mul(static_cast<unsigned char>(255.0f * shade), tint.r),
+                   mul(static_cast<unsigned char>(255.0f * shade), tint.g),
+                   mul(static_cast<unsigned char>(255.0f * shade), tint.b),
+                   255);
+        const Vec3 corners[4] = {c0, c1, c2, c3};
+        const int order[6] = {0, 1, 2, 0, 2, 3};
+        for (const int idx : order) {
+            rlTexCoord2f(rect.u0 + uvs[idx][0] * (rect.u1 - rect.u0),
+                         rect.v0 + uvs[idx][1] * (rect.v1 - rect.v0));
+            rlVertex3f(corners[idx].x, corners[idx].y, corners[idx].z);
+        }
+    };
+
+    BeginBlendMode(BLEND_ALPHA);
+    rlDisableDepthTest();
+    rlDisableDepthMask();
+    rlSetTexture(texture_id);
+    rlBegin(RL_TRIANGLES);
+    {  // Top (+Y local), bottom (-Y)
+        const float uv[4][2] = {{0, 0}, {0, 1}, {1, 1}, {1, 0}};
+        face(corner(-1, 1, -1), corner(-1, 1, 1), corner(1, 1, 1),
+             corner(1, 1, -1), rect_top, uv, 1.0f);
+        const float uvb[4][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
+        face(corner(-1, -1, -1), corner(1, -1, -1), corner(1, -1, 1),
+             corner(-1, -1, 1), rect_bottom, uvb, 0.5f);
+    }
+    {  // Toward camera (+Z local) and away (-Z), side art upright
+        const float uv[4][2] = {{0, 1}, {1, 1}, {1, 0}, {0, 0}};
+        face(corner(-1, -1, 1), corner(1, -1, 1), corner(1, 1, 1),
+             corner(-1, 1, 1), rect_side, uv, 0.8f);
+        const float uvb[4][2] = {{1, 1}, {0, 1}, {0, 0}, {1, 0}};
+        face(corner(1, -1, -1), corner(-1, -1, -1), corner(-1, 1, -1),
+             corner(1, 1, -1), rect_side, uvb, 0.8f);
+    }
+    {  // Right (+X) and left (-X)
+        const float uv[4][2] = {{0, 1}, {1, 1}, {1, 0}, {0, 0}};
+        face(corner(1, -1, 1), corner(1, -1, -1), corner(1, 1, -1),
+             corner(1, 1, 1), rect_side, uv, 0.62f);
+        const float uvb[4][2] = {{1, 1}, {0, 1}, {0, 0}, {1, 0}};
+        face(corner(-1, -1, -1), corner(-1, -1, 1), corner(-1, 1, 1),
+             corner(-1, 1, -1), rect_side, uvb, 0.62f);
+    }
+    rlEnd();
+    rlSetTexture(0);
+    rlEnableDepthMask();
+    rlEnableDepthTest();
+    EndBlendMode();
+}
+
+// Rain streaks (P2 extra): short vertical quads billboarded around the
+// view axis, alpha from each drop's intensity, day/night tinted.
+void draw_rain(const std::vector<cubestead::game::RainDrop>& drops,
+               const cubestead::engine::Vec3& right, const Color& tint) {
+    if (drops.empty()) {
+        return;
+    }
+    const auto mul = [](unsigned char a, unsigned char b) {
+        return static_cast<unsigned char>(
+            (static_cast<unsigned>(a) * static_cast<unsigned>(b)) / 255u);
+    };
+    BeginBlendMode(BLEND_ALPHA);
+    rlDisableDepthMask();
+    rlSetTexture(0);
+    rlBegin(RL_TRIANGLES);
+    for (const cubestead::game::RainDrop& drop : drops) {
+        const unsigned char alpha = mul(
+            static_cast<unsigned char>(drop.intensity * 255.0f * 0.55f),
+            tint.a);
+        rlColor4ub(mul(168, tint.r), mul(188, tint.g), mul(214, tint.b),
+                   alpha);
+        const Vec3 base{drop.x, drop.y, drop.z};
+        const Vec3 top = base + Vec3{0.0f, 0.85f, 0.0f};
+        const Vec3 side = right * 0.02f;
+        const Vec3 bl = base - side;
+        const Vec3 br = base + side;
+        const Vec3 tr = top + side;
+        const Vec3 tl = top - side;
+        rlVertex3f(bl.x, bl.y, bl.z);
+        rlVertex3f(br.x, br.y, br.z);
+        rlVertex3f(tr.x, tr.y, tr.z);
+        rlVertex3f(bl.x, bl.y, bl.z);
+        rlVertex3f(tr.x, tr.y, tr.z);
+        rlVertex3f(tl.x, tl.y, tl.z);
+    }
+    rlEnd();
+    rlEnableDepthMask();
+    EndBlendMode();
+}
+
+void draw_particles(const cubestead::game::ParticleSystem& system,
+                    const cubestead::engine::Vec3& right,
+                    const cubestead::engine::Vec3& up, const Color& tint) {
+    const std::vector<cubestead::game::Particle>& particles =
+        system.particles();
+    if (particles.empty()) {
+        return;
+    }
+    const auto mul = [](unsigned char a, unsigned char b) {
+        return static_cast<unsigned char>(
+            (static_cast<unsigned>(a) * static_cast<unsigned>(b)) / 255u);
+    };
+    BeginBlendMode(BLEND_ALPHA);
+    rlDisableDepthMask();
+    rlSetTexture(0);
+    rlBegin(RL_TRIANGLES);
+    for (const cubestead::game::Particle& particle : particles) {
+        const unsigned char alpha = mul(particle.effective_alpha(), tint.a);
+        if (alpha == 0) {
+            continue;
+        }
+        const float h = particle.half_size;
+        const cubestead::engine::Vec3& centre = particle.position;
+        const cubestead::engine::Vec3 bl = centre - right * h - up * h;
+        const cubestead::engine::Vec3 br = centre + right * h - up * h;
+        const cubestead::engine::Vec3 tr = centre + right * h + up * h;
+        const cubestead::engine::Vec3 tl = centre - right * h + up * h;
+        rlColor4ub(mul(particle.r, tint.r), mul(particle.g, tint.g),
+                   mul(particle.b, tint.b), alpha);
+        rlVertex3f(bl.x, bl.y, bl.z);
+        rlVertex3f(br.x, br.y, br.z);
+        rlVertex3f(tr.x, tr.y, tr.z);
+        rlVertex3f(bl.x, bl.y, bl.z);
+        rlVertex3f(tr.x, tr.y, tr.z);
+        rlVertex3f(tl.x, tl.y, tl.z);
+    }
+    rlEnd();
+    rlEnableDepthMask();
+    EndBlendMode();
+}
+
+void draw_cloud_layer(std::uint32_t seed, float drift_cells,
+                      const cubestead::engine::Vec3& eye, const Color& tint) {
+    const int centre_x = static_cast<int>(std::floor(eye.x));
+    const int centre_z = static_cast<int>(std::floor(eye.z));
+    const std::vector<cubestead::game::CloudVertex> triangles =
+        cubestead::game::build_cloud_triangles(seed, centre_x, centre_z,
+                                               drift_cells);
+    if (triangles.empty()) {
+        return;
+    }
+    const auto mul = [](unsigned char a, unsigned char b) {
+        return static_cast<unsigned char>(
+            (static_cast<unsigned>(a) * static_cast<unsigned>(b)) / 255u);
+    };
+    BeginBlendMode(BLEND_ALPHA);
+    rlDisableDepthMask();
+    rlSetTexture(0);  // flat vertex colours, no atlas
+    rlBegin(RL_TRIANGLES);
+    for (const cubestead::game::CloudVertex& vertex : triangles) {
+        rlColor4ub(mul(vertex.r, tint.r), mul(vertex.g, tint.g),
+                   mul(vertex.b, tint.b), mul(vertex.a, tint.a));
+        rlVertex3f(vertex.x, vertex.y, vertex.z);
+    }
+    rlEnd();
+    rlEnableDepthMask();
+    EndBlendMode();
+}
+
+}  // namespace
+
 int main() {
     WindowConfig config{};
     config.width = 1280;
@@ -603,6 +980,21 @@ int main() {
     SetExitKey(0);   // Esc is ours: pause in game, quit from the title menu
     EnableCursor();  // the game starts on the title menu
     SoundBank sfx;   // procedural break/place/footstep sounds (M6)
+
+    // Crack-stage strip for the mining overlay (P2 extra), uploaded once.
+    Texture2D crack_texture{};
+    {
+        const cubestead::game::AtlasPixels strip =
+            cubestead::game::generate_crack_strip();
+        Image crack_image{};
+        crack_image.data = const_cast<std::uint8_t*>(strip.rgba.data());
+        crack_image.width = strip.width;
+        crack_image.height = strip.height;
+        crack_image.mipmaps = 1;
+        crack_image.format = PIXELFORMAT_UNCOMPRESSED_R8G8B8A8;
+        crack_texture = LoadTextureFromImage(crack_image);
+        SetTextureFilter(crack_texture, TEXTURE_FILTER_POINT);
+    }
 
     GameSettings settings{};
     std::optional<SaveData> existing_save = load_game(kSavePath);
@@ -623,12 +1015,84 @@ int main() {
     AppState state = AppState::Title;
     TextField focused_field = TextField::None;
     float physics_accumulator = 0.0f;
+    int last_crack_stage = -1;  // mining tick-sound edge (P2 extra)
     Vec3 last_feet{};           // for footstep distance tracking
     float step_distance = 0.0f;
     bool inventory_open = false;  // E-key inventory overlay (P2)
     std::optional<RaycastHit> current_target;
     std::string feedback_text;
     bool quit = false;
+
+    // Drowning respawn: back on the surface above the death spot, grounded.
+    const auto respawn_player = [&session, &feedback_text]() {
+        const Vec3 pos = session->player.position();
+        const cubestead::game::World& world = session->streamer.world();
+        const int bx = static_cast<int>(std::floor(pos.x));
+        const int bz = static_cast<int>(std::floor(pos.z));
+        float feet_y = static_cast<float>(cubestead::game::kChunkHeight - 1);
+        for (int y = cubestead::game::kChunkHeight - 1; y >= 0; --y) {
+            if (cubestead::game::block_props(
+                    world.block_at_world(bx, y, bz))
+                    .solid) {
+                feet_y = static_cast<float>(y + 1);
+                break;
+            }
+        }
+        session->player.set_flying(false);
+        session->player.respawn_at(Vec3{pos.x, feet_y, pos.z});
+        feedback_text =
+            session->player.death_cause() == Player::DeathCause::Fall
+                ? "You took a nasty fall - back on your feet."
+                : "You drowned - back on dry land.";
+    };
+
+    // Ambient soundscape (P2 extra): wind rises with altitude/speed,
+    // water laps when in or beside water, birdsong by day; submersion
+    // muffles it all via the director.
+    const auto apply_ambient = [&session, &sfx](float dt) {
+        const Vec3 pos = session->player.position();
+        const Vec3 vel = session->player.velocity();
+        const float speed =
+            std::sqrt(vel.x * vel.x + vel.y * vel.y + vel.z * vel.z);
+        const float altitude =
+            std::clamp((pos.y - 50.0f) / 70.0f, 0.0f, 1.0f);
+        const float speed01 = std::clamp(speed / 10.0f, 0.0f, 1.0f);
+        cubestead::game::AmbientState state{};
+        state.daylight = session->day_cycle.daylight();
+        state.wind_base = std::clamp(
+            0.15f + altitude * 0.65f + speed01 * 0.2f +
+                session->weather.rain_amount() * 0.25f,
+            0.0f, 1.0f);
+        state.near_water =
+            session->player.in_water() || session->player.eye_submerged();
+        state.submerged = session->player.eye_submerged();
+        const cubestead::game::AmbientLevels levels =
+            session->ambient.update(dt, state);
+        sfx.set_wind_volume(levels.wind_volume);
+        sfx.set_water_volume(levels.water_volume);
+        if (levels.chirp_now) {
+            sfx.play_chirp();
+        }
+        {
+            // Rain is audible everywhere but muffled without open sky.
+            const Vec3 eye = session->player.eye_position();
+            const int bx = static_cast<int>(std::floor(eye.x));
+            const int bz = static_cast<int>(std::floor(eye.z));
+            bool exposed = true;
+            for (int y = static_cast<int>(std::floor(eye.y)) + 1;
+                 y < cubestead::game::kChunkHeight; ++y) {
+                if (cubestead::game::block_props(
+                        session->streamer.world().block_at_world(bx, y, bz))
+                        .opaque) {
+                    exposed = false;
+                    break;
+                }
+            }
+            sfx.set_rain_volume(session->weather.rain_amount() *
+                                (exposed ? 1.0f : 0.12f));
+        }
+        sfx.update_ambient();
+    };
 
     const auto service_streamer = [&session]() {
         cubestead::game::StreamerUpdate streamed =
@@ -685,6 +1149,10 @@ int main() {
         if (state == AppState::Title) {
             // Slow panorama behind the menu; chunks keep streaming.
             session->player.add_rotation(delta * 3.0f, 0.0f);
+            session->cloud_drift_cells +=
+                delta * cubestead::game::kCloudDriftCellsPerSecond;
+            session->weather.update(delta);
+            apply_ambient(delta);
             service_streamer();
             handle_field_input(focused_field, name_text, seed_text);
             if (IsKeyPressed(KEY_ESCAPE)) {
@@ -724,8 +1192,45 @@ int main() {
                 } else {
                     render_alpha = physics_accumulator / Player::kFixedStep;
                 }
+                // Landing effects (before any respawn moves the player):
+                // dust puff in the ground block's colours + a thud scaled
+                // by impact speed.
+                if (const float impact =
+                        session->player.consume_landing_impact();
+                    impact >= 5.0f) {
+                    const float strength =
+                        std::clamp((impact - 5.0f) / 25.0f, 0.0f, 1.0f);
+                    const Vec3 feet = session->player.position();
+                    const int gx = static_cast<int>(std::floor(feet.x));
+                    const int gz = static_cast<int>(std::floor(feet.z));
+                    const int gy =
+                        static_cast<int>(std::floor(feet.y - 0.05f));
+                    BlockType ground = session->streamer.world().block_at_world(
+                        gx, gy, gz);
+                    if (ground == BlockType::Air) {
+                        ground = BlockType::Dirt;
+                    }
+                    session->particles.spawn_landing_dust(
+                        Vec3{feet.x, feet.y + 0.12f, feet.z}, ground, strength);
+                    sfx.play_land(strength);
+                }
+                if (session->player.dead()) {
+                    respawn_player();
+                }
 
                 session->day_cycle.advance(delta);  // the sun marches on
+                session->cloud_drift_cells +=
+                    delta * cubestead::game::kCloudDriftCellsPerSecond;
+                session->particles.update(delta);
+                {
+                    const Vec3 vm_vel = session->player.velocity();
+                    session->viewmodel.update(
+                        delta,
+                        std::sqrt(vm_vel.x * vm_vel.x + vm_vel.z * vm_vel.z),
+                        session->player.on_ground());
+                }
+                session->weather.update(delta);
+                apply_ambient(delta);
 
                 // Footsteps: every ~2.2 blocks travelled while grounded.
                 const Vec3 feet_now = session->player.position();
@@ -759,10 +1264,42 @@ int main() {
                         session->hotbar.select(static_cast<std::size_t>(slot));
                     }
                 }
+                // Hold-to-mine (P2 extra): progress tracks the targeted
+                // cell while LMB is held; broke_now fires on completion
+                // (instant for soft blocks). Repeated viewmodel chops and
+                // a tick per crack stage sell the effort.
+                bool broke_now = false;
+                {
+                    cubestead::game::MineTarget mine_target{};
+                    if (current_target && current_target->hit) {
+                        mine_target.valid = true;
+                        mine_target.x = current_target->block_x;
+                        mine_target.y = current_target->block_y;
+                        mine_target.z = current_target->block_z;
+                        mine_target.type =
+                            session->streamer.world().block_at_world(
+                                mine_target.x, mine_target.y, mine_target.z);
+                    }
+                    broke_now = session->mining.update(
+                        delta, IsMouseButtonDown(MOUSE_BUTTON_LEFT),
+                        mine_target);
+                    if (session->mining.progress() > 0.0f) {
+                        if (session->viewmodel.swing_t() >= 1.0f) {
+                            session->viewmodel.trigger_swing();
+                        }
+                        const int stage = session->mining.crack_stage();
+                        if (stage > last_crack_stage) {
+                            sfx.play_mine_tick();
+                        }
+                        last_crack_stage = stage;
+                    } else {
+                        last_crack_stage = -1;
+                    }
+                }
                 if (current_target->hit) {
                     BlockEditResult edit;
                     bool edit_is_break = false;
-                    if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                    if (broke_now) {
                         edit = break_block(session->streamer.world(), *current_target);
                         edit_is_break = true;
                     } else if (IsMouseButtonPressed(MOUSE_BUTTON_RIGHT)) {
@@ -776,6 +1313,18 @@ int main() {
                         } else {
                             sfx.play_place();
                         }
+                        const Vec3 edit_centre{
+                            static_cast<float>(edit.block_x) + 0.5f,
+                            static_cast<float>(edit.block_y) + 0.5f,
+                            static_cast<float>(edit.block_z) + 0.5f};
+                        if (edit_is_break) {
+                            session->particles.spawn_block_break(edit_centre,
+                                                                 edit.previous);
+                        } else {
+                            session->particles.spawn_block_place(edit_centre,
+                                                                 edit.current);
+                        }
+                        session->viewmodel.trigger_swing();
                         session->streamer.record_edit(edit.chunk);
                         session->unsaved_edits = true;
                         for (const ChunkCoord coord : affected_chunks(
@@ -808,15 +1357,51 @@ int main() {
                              static_cast<float>(window.height());
         const Player::RenderPose pose =
             session->player.render_pose(render_alpha);
+        // Underwater murk: a short far plane clips distant chunks into
+        // the blue clear colour below (see underwater_sky).
+        const bool submerged = session->player.eye_submerged();
+        // Open sky above the rendered eye? Gates visible rain streaks.
+        const bool sky_exposed = [&session, &pose]() {
+            const int bx = static_cast<int>(std::floor(pose.eye.x));
+            const int bz = static_cast<int>(std::floor(pose.eye.z));
+            for (int y = static_cast<int>(std::floor(pose.eye.y)) + 1;
+                 y < cubestead::game::kChunkHeight; ++y) {
+                if (cubestead::game::block_props(
+                        session->streamer.world().block_at_world(bx, y, bz))
+                        .opaque) {
+                    return false;
+                }
+            }
+            return true;
+        }();
         const Frustum frustum = Frustum::from_camera(
             pose.eye, pose.forward, pose.right, pose.up,
-            session->player.fov_degrees(), aspect, /*near_plane=*/0.1f,
-            /*far_plane=*/220.0f);
+            session->player.render_fov_degrees(), aspect, /*near_plane=*/0.1f,
+            /*far_plane=*/submerged ? 16.0f : 220.0f);
 
-        session->renderer.set_tint(
-            to_raylib_color(session->day_cycle.sun_tint()));
-        window.begin_frame(to_raylib_color(session->day_cycle.sky_color()));
-        BeginMode3D(to_raylib_camera(pose, session->player.fov_degrees()));
+        {
+            Color tint = to_raylib_color(session->day_cycle.sun_tint());
+            if (!submerged) {  // rain dims the scene under grey skies
+                const float dim =
+                    1.0f - 0.22f * session->weather.rain_amount();
+                tint.r = static_cast<unsigned char>(tint.r * dim);
+                tint.g = static_cast<unsigned char>(tint.g * dim);
+                tint.b = static_cast<unsigned char>(tint.b * dim);
+            }
+            session->renderer.set_tint(tint);
+        }
+        SkyColor sky = session->day_cycle.sky_color();
+        if (!submerged && session->weather.rain_amount() > 0.0f) {
+            const float rain_mix = session->weather.rain_amount() * 0.55f;
+            const SkyColor grey{0.32f, 0.40f, 0.52f};
+            sky = SkyColor{sky.r + (grey.r - sky.r) * rain_mix,
+                           sky.g + (grey.g - sky.g) * rain_mix,
+                           sky.b + (grey.b - sky.b) * rain_mix};
+        }
+        window.begin_frame(submerged ? to_raylib_color(underwater_sky(sky))
+                                     : to_raylib_color(sky));
+        BeginMode3D(
+            to_raylib_camera(pose, session->player.render_fov_degrees()));
         session->renderer.draw(frustum, pose.eye, pose.forward);
         if (current_target && current_target->hit) {
             DrawCubeWires(Vector3{static_cast<float>(current_target->block_x) + 0.5f,
@@ -824,7 +1409,49 @@ int main() {
                                   static_cast<float>(current_target->block_z) + 0.5f},
                           1.002f, 1.002f, 1.002f, Color{25, 25, 25, 255});
         }
+        if (current_target && current_target->hit &&
+            session->mining.crack_stage() >= 0) {
+            draw_crack_overlay(crack_texture.id, current_target->block_x,
+                               current_target->block_y,
+                               current_target->block_z,
+                               session->mining.crack_stage());
+        }
+        if (!submerged) {
+            draw_sky_bodies(pose.eye, pose.right, pose.up, session->stars,
+                            session->day_cycle,
+                            to_raylib_color(session->day_cycle.sun_tint()),
+                            static_cast<float>(GetTime()));
+        }
+        draw_cloud_layer(static_cast<std::uint32_t>(session->seed),
+                         session->cloud_drift_cells, pose.eye,
+                         to_raylib_color(session->day_cycle.sun_tint()));
+        if (session->weather.rain_amount() > 0.01f) {
+            draw_rain(cubestead::game::build_rain_drops(
+                          static_cast<std::uint32_t>(session->seed),
+                          static_cast<int>(std::floor(pose.eye.x)),
+                          static_cast<int>(std::floor(pose.eye.y)),
+                          static_cast<int>(std::floor(pose.eye.z)),
+                          session->weather.rain_amount(),
+                          static_cast<float>(GetTime()), sky_exposed),
+                      pose.right,
+                      to_raylib_color(session->day_cycle.sun_tint()));
+        }
+        draw_particles(session->particles, pose.right, pose.up,
+                       to_raylib_color(session->day_cycle.sun_tint()));
+        if (state == AppState::Playing && !inventory_open) {
+            draw_viewmodel(session->hotbar.selected_block(),
+                           session->renderer.texture_id(), pose.eye,
+                           pose.right, pose.up, pose.forward,
+                           session->viewmodel.pose(
+                               static_cast<float>(GetTime())),
+                           to_raylib_color(session->day_cycle.sun_tint()));
+        }
         EndMode3D();
+        if (submerged) {
+            // Murk overlay dims the clipped-distance view into fog.
+            DrawRectangle(0, 0, window.width(), window.height(),
+                          Color{8, 36, 84, 92});
+        }
 
         if (state == AppState::Playing && !inventory_open) {
             const Vec3 pos = session->player.position();
@@ -908,6 +1535,58 @@ int main() {
                     DrawText(slot_label, slot_x + (kSlotSize - label_width) / 2,
                              hotbar_y + kSlotSize / 2 - 5, 10, kTextColor);
                 }
+
+                // Breath bubbles (10 pips) while air is below full; health
+                // hearts appear once drowning damage has bitten.
+                if (session->player.eye_submerged() ||
+                    session->player.air_fraction() < 1.0f) {
+                    const int bubbles = 10;
+                    const float fraction = session->player.air_fraction();
+                    const int bubble_y = hotbar_y - 46;
+                    int bubble_x =
+                        (window.width() - (bubbles * 22 - 6)) / 2;
+                    for (int i = 0; i < bubbles; ++i) {
+                        const bool filled =
+                            fraction > (static_cast<float>(i) + 0.5f) /
+                                           static_cast<float>(bubbles);
+                        const Color fill =
+                            filled ? Color{140, 210, 255, 255}
+                                   : Color{20, 30, 45, 160};
+                        DrawCircle(bubble_x + 8, bubble_y + 8, 7.0f, fill);
+                        DrawCircleLines(bubble_x + 8, bubble_y + 8, 7.0f,
+                                        Color{220, 240, 255, 255});
+                        bubble_x += 22;
+                    }
+                }
+                if (session->player.health() < Player::kMaxHealth) {
+                    const int hearts = 10;  // 2 hp per heart
+                    const float hp = session->player.health();
+                    const int hearts_y = hotbar_y - 74;
+                    int heart_x =
+                        (window.width() - (hearts * 22 - 6)) / 2;
+                    constexpr int kPx = 2;
+                    const char* const rows[6] = {" XX XX ", "XXXXXXX",
+                                                 "XXXXXXX", " XXXXX ",
+                                                 "  XXX  ", "   X   "};
+                    for (int i = 0; i < hearts; ++i) {
+                        const float heart_hp = std::clamp(
+                            hp - static_cast<float>(i) * 2.0f, 0.0f, 2.0f);
+                        const Color fill =
+                            heart_hp >= 2.0f ? Color{230, 60, 60, 255}
+                            : heart_hp >= 1.0f ? Color{200, 90, 80, 255}
+                                               : Color{60, 25, 25, 255};
+                        for (int r = 0; r < 6; ++r) {
+                            for (int c = 0; c < 7; ++c) {
+                                if (rows[r][c] == 'X') {
+                                    DrawRectangle(heart_x + c * kPx,
+                                                  hearts_y + r * kPx, kPx, kPx,
+                                                  fill);
+                                }
+                            }
+                        }
+                        heart_x += 22;
+                    }
+                }
             }
 
             DrawText("Cubestead (M6) - WASD walk, Space jump, Shift sprint, "
@@ -973,5 +1652,6 @@ int main() {
     if (session && session->unsaved_edits) {
         (void)save_session();
     }
+    UnloadTexture(crack_texture);
     return 0;
 }  // ~Session (streamer workers, then renderer GPU meshes), ~Window (RAII).

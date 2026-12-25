@@ -1,4 +1,4 @@
-// P2 unit tests: creative flight, swimming, day cycle, and block light
+// P2 unit tests: creative flight, swimming, day cycle, block light,
 // (hover, vertical control, collision, sprint boost, glowstone flood
 // fill). Pure logic against hand-built Worlds, headless:
 //   ctest --test-dir build
@@ -10,6 +10,13 @@
 #include "block.hpp"
 #include "chunk.hpp"
 #include "chunk_mesher.hpp"
+#include "clouds.hpp"
+#include "ambient.hpp"
+#include "particles.hpp"
+#include "atlas.hpp"
+#include "mining.hpp"
+#include "viewmodel.hpp"
+#include "weather.hpp"
 #include "chunk_snapshot.hpp"
 #include "day_cycle.hpp"
 #include "editing.hpp"
@@ -623,4 +630,735 @@ TEST_CASE("sort_transparent_faces covers real mesher output (P2)") {
     for (const int count : seen) {
         CHECK(count == 1);
     }
+}
+
+TEST_CASE("Cloud pattern is deterministic, seeded, partial, and drifts (P2)") {
+    const auto covered_count = [](std::uint32_t seed, float drift) {
+        int covered = 0;
+        for (int z = -32; z < 32; ++z) {
+            for (int x = -32; x < 32; ++x) {
+                if (is_cloud_cell(seed, x, z, drift)) {
+                    ++covered;
+                }
+            }
+        }
+        return covered;
+    };
+
+    const int covered = covered_count(1337, 0.0f);
+    CHECK(covered == covered_count(1337, 0.0f));  // deterministic
+    // Partial coverage: clouds exist but most of the sky is clear.
+    CHECK(covered > 4096 * 5 / 100);
+    CHECK(covered < 4096 * 45 / 100);
+
+    // A different seed changes the pattern somewhere in the region.
+    bool seed_differs = false;
+    // Drift slides the pattern: some cell flips coverage.
+    bool drift_differs = false;
+    for (int z = -32; z < 32 && !(seed_differs && drift_differs); ++z) {
+        for (int x = -32; x < 32; ++x) {
+            seed_differs = seed_differs ||
+                           (is_cloud_cell(1337, x, z, 0.0f) !=
+                            is_cloud_cell(42, x, z, 0.0f));
+            drift_differs = drift_differs ||
+                            (is_cloud_cell(1337, x, z, 0.0f) !=
+                             is_cloud_cell(1337, x, z, 13.25f));
+        }
+    }
+    CHECK(seed_differs);
+    CHECK(drift_differs);
+}
+
+TEST_CASE("Cloud triangles are outward boxes with merged runs (P2)") {
+    const std::vector<CloudVertex> triangles = build_cloud_triangles(1337, 0, 0, 0.0f);
+    REQUIRE(!triangles.empty());
+    CHECK(triangles.size() % 36u == 0u);  // 6 faces x 6 verts per box
+
+    // Every vertex sits on the layer slab, untextured grey, cloud alpha.
+    for (const CloudVertex& v : triangles) {
+        CHECK(v.y >= kCloudBottomY - 0.001f);
+        CHECK(v.y <= kCloudBottomY + kCloudThickness + 0.001f);
+        CHECK(v.a == kCloudAlpha);
+        CHECK(v.r == v.g);
+        CHECK(v.g == v.b);
+    }
+
+    // Every triangle's geometric normal is axis-aligned, and all six
+    // outward directions occur (winding faces away from the box).
+    bool seen[6] = {};
+    for (std::size_t i = 0; i + 2u < triangles.size(); i += 3u) {
+        const CloudVertex& a = triangles[i];
+        const Vec3 ab{triangles[i + 1u].x - a.x, triangles[i + 1u].y - a.y,
+                      triangles[i + 1u].z - a.z};
+        const Vec3 ac{triangles[i + 2u].x - a.x, triangles[i + 2u].y - a.y,
+                      triangles[i + 2u].z - a.z};
+        const Vec3 n = normalized(cross(ab, ac));
+        const float comps[3] = {n.x, n.y, n.z};
+        int axis = 0;
+        for (int k = 1; k < 3; ++k) {
+            if (std::fabs(comps[k]) > std::fabs(comps[axis])) {
+                axis = k;
+            }
+        }
+        CHECK(is_near(std::fabs(comps[axis]), 1.0f, 0.01f));
+        seen[axis * 2 + (comps[axis] < 0.0f ? 1 : 0)] = true;
+    }
+    for (const bool direction_seen : seen) {
+        CHECK(direction_seen);
+    }
+
+    // Runs merged: fewer boxes than covered cells over the same region.
+    std::size_t covered_cells = 0;
+    for (int z = -kCloudRadiusCells; z <= kCloudRadiusCells; ++z) {
+        for (int x = -kCloudRadiusCells; x <= kCloudRadiusCells; ++x) {
+            if (is_cloud_cell(1337, x, z, 0.0f)) {
+                ++covered_cells;
+            }
+        }
+    }
+    CHECK(triangles.size() / 36u < covered_cells);
+
+    // Deterministic rebuild: identical input, identical output.
+    const std::vector<CloudVertex> again = build_cloud_triangles(1337, 0, 0, 0.0f);
+    REQUIRE(again.size() == triangles.size());
+    CHECK(again.front().x == triangles.front().x);
+    CHECK(again.back().z == triangles.back().z);
+}
+
+TEST_CASE("Block break/place bursts spawn, fly, and expire (P2 particles)") {
+    ParticleSystem system(7);
+    system.spawn_block_break(Vec3{8.5f, 10.5f, 8.5f}, BlockType::Grass);
+    REQUIRE(system.alive_count() == ParticleSystem::kBreakParticleCount);
+    for (const Particle& particle : system.particles()) {
+        CHECK(particle.g > particle.r);  // grass palette stays green
+        CHECK(particle.effective_alpha() == particle.a);
+        CHECK(particle.half_size >= 0.045f);
+        CHECK(particle.half_size <= 0.09f);
+        CHECK(particle.velocity.y > 0.0f);  // debris pops upward
+    }
+
+    const float vy0 = system.particles().front().velocity.y;
+    system.update(0.1f);  // shortest lifetime is 0.35 s: nobody dies yet
+    REQUIRE(system.alive_count() == ParticleSystem::kBreakParticleCount);
+    CHECK(is_near(system.particles().front().velocity.y,
+                  vy0 - ParticleSystem::kGravity * 0.1f, 0.001f));
+    // Fully opaque until the fade window (last 35% of life).
+    CHECK(system.particles().front().effective_alpha() ==
+          system.particles().front().a);
+
+    system.update(10.0f);
+    CHECK(system.alive_count() == 0u);
+
+    ParticleSystem placer(7);
+    placer.spawn_block_place(Vec3{}, BlockType::Stone);
+    CHECK(placer.alive_count() == ParticleSystem::kPlaceParticleCount);
+}
+
+TEST_CASE("Particle bursts are deterministic and capped (P2 particles)") {
+    ParticleSystem a(42);
+    ParticleSystem b(42);
+    a.spawn_block_break(Vec3{1, 2, 3}, BlockType::Stone);
+    b.spawn_block_break(Vec3{1, 2, 3}, BlockType::Stone);
+    REQUIRE(a.alive_count() == b.alive_count());
+    CHECK(a.particles().front().position.x == b.particles().front().position.x);
+    CHECK(a.particles().front().velocity.y == b.particles().front().velocity.y);
+    CHECK(a.particles().front().r == b.particles().front().r);
+
+    ParticleSystem c(43);
+    c.spawn_block_break(Vec3{1, 2, 3}, BlockType::Stone);
+    CHECK(c.particles().front().position.x != a.particles().front().position.x);
+
+    ParticleSystem capped(1);
+    for (int i = 0; i < 100; ++i) {
+        capped.spawn_block_break(Vec3{}, BlockType::Dirt);
+    }
+    CHECK(capped.alive_count() == ParticleSystem::kMaxParticles);
+}
+
+TEST_CASE("Particle palette and life fade (P2 particles)") {
+    ParticleSystem glow(9);
+    glow.spawn_block_break(Vec3{}, BlockType::Glowstone);
+    long sum_r = 0;
+    long sum_g = 0;
+    long sum_b = 0;
+    for (const Particle& particle : glow.particles()) {
+        sum_r += particle.r;
+        sum_g += particle.g;
+        sum_b += particle.b;
+    }
+    CHECK(sum_r > sum_g);  // warm average palette
+    CHECK(sum_g > sum_b);
+
+    glow.update(0.5f);  // 0.35 s particles die; the longest-lived fade
+    REQUIRE(glow.alive_count() > 0u);
+    bool faded = false;
+    for (const Particle& particle : glow.particles()) {
+        faded = faded || (particle.effective_alpha() < 200);
+    }
+    CHECK(faded);
+
+    ParticleSystem glass(9);
+    glass.spawn_block_break(Vec3{}, BlockType::Glass);
+    CHECK(glass.particles().front().a == 170);  // translucent shards
+}
+
+TEST_CASE("Breath drains underwater, refills in air, drowning kills (P2)") {
+    World world = make_swim_world();
+    // Feet on the lakebed (y=10); eye at 11.62 is inside water (y 10..13).
+    Player player(Vec3{12.5f, 10.0f, 8.5f});
+    CHECK(is_near(player.air_fraction(), 1.0f));
+    CHECK(is_near(player.health(), Player::kMaxHealth));
+
+    run_steps(player, world, PlayerInput{}, 60);  // 1 s submerged
+    CHECK(player.eye_submerged());
+    CHECK(is_near(player.air_fraction(),
+                  1.0f - 1.0f / Player::kMaxAirSeconds, 0.02f));
+    CHECK(is_near(player.health(), Player::kMaxHealth));
+
+    // Eye above the surface (14.62 > water top 14): air refills.
+    const float air_before = player.air_fraction();
+    player.set_position(Vec3{12.5f, 13.0f, 8.5f});
+    run_steps(player, world, PlayerInput{}, 5);
+    CHECK_FALSE(player.eye_submerged());
+    CHECK(player.air_fraction() > air_before);
+
+    // Stay under: lungs empty at ~15 s, then drowning damage to death.
+    player.set_position(Vec3{12.5f, 10.0f, 8.5f});
+    int guard = 0;
+    while (!player.dead() && guard++ < 60) {
+        run_steps(player, world, PlayerInput{}, 60);
+    }
+    CHECK(player.dead());
+    CHECK(player.air_fraction() == 0.0f);
+    CHECK(player.health() == 0.0f);
+
+    // Respawn restores everything at the new spot.
+    player.respawn_at(Vec3{12.5f, 20.0f, 8.5f});
+    CHECK_FALSE(player.dead());
+    CHECK(is_near(player.health(), Player::kMaxHealth));
+    CHECK(is_near(player.air_fraction(), 1.0f));
+}
+
+TEST_CASE("Breath stays full in air; damage() clamps (P2)") {
+    World world = make_flight_world();
+    Player player(Vec3{8.5f, 10.0f, 8.5f});  // standing on the floor, eye in air
+    run_steps(player, world, PlayerInput{}, 120);
+    CHECK_FALSE(player.eye_submerged());
+    CHECK(is_near(player.air_fraction(), 1.0f));
+
+    player.damage(3.0f);
+    CHECK(is_near(player.health(), Player::kMaxHealth - 3.0f));
+    player.damage(-5.0f);  // negative damage ignored
+    CHECK(is_near(player.health(), Player::kMaxHealth - 3.0f));
+    player.damage(1000.0f);
+    CHECK(player.dead());
+}
+
+TEST_CASE("Ambient wind/water levels approach their targets (P2 ambient)") {
+    AmbientDirector director(1);
+    AmbientState day{};
+    day.daylight = 1.0f;
+    day.wind_base = 1.0f;
+    AmbientLevels levels;
+    for (int i = 0; i < 200; ++i) {  // 20 s
+        levels = director.update(0.1f, day);
+    }
+    // Full exposure by day: target 0.85, approached asymptotically.
+    CHECK(levels.wind_volume > 0.75f);
+    CHECK(levels.wind_volume <= 0.85f);
+    CHECK(levels.water_volume == 0.0f);  // no water nearby
+
+    AmbientDirector night(1);
+    AmbientState dark{};
+    dark.daylight = 0.0f;
+    dark.wind_base = 1.0f;
+    for (int i = 0; i < 200; ++i) {
+        levels = night.update(0.1f, dark);
+    }
+    // Night wind target is 45% of the day factor: 0.85 * 0.45 = 0.38.
+    CHECK(levels.wind_volume > 0.3f);
+    CHECK(levels.wind_volume < 0.45f);
+
+    AmbientDirector shore(1);
+    AmbientState wet{};
+    wet.near_water = true;
+    for (int i = 0; i < 100; ++i) {  // 10 s
+        levels = shore.update(0.1f, wet);
+    }
+    CHECK(levels.water_volume > 0.25f);  // target 0.32
+    for (int i = 0; i < 200; ++i) {      // leaving the water fades it out
+        wet.near_water = false;
+        levels = shore.update(0.1f, wet);
+    }
+    CHECK(levels.water_volume < 0.01f);
+}
+
+TEST_CASE("Ambient submersion muffles; birdsong is gated (P2 ambient)") {
+    AmbientState dry{};
+    dry.daylight = 1.0f;
+    dry.wind_base = 1.0f;
+    dry.near_water = true;
+    AmbientState wet = dry;
+    wet.submerged = true;
+
+    AmbientDirector dry_director(5);
+    AmbientDirector wet_director(5);
+    AmbientLevels dry_levels;
+    AmbientLevels wet_levels;
+    for (int i = 0; i < 200; ++i) {
+        dry_levels = dry_director.update(0.1f, dry);
+        wet_levels = wet_director.update(0.1f, wet);
+    }
+    CHECK(wet_levels.wind_volume < dry_levels.wind_volume * 0.5f);
+    CHECK(wet_levels.water_volume < dry_levels.water_volume);
+
+    // Birdsong fires in daylight on dry land (cooldowns are 4..14 s).
+    AmbientDirector singer(5);
+    int chirps = 0;
+    for (int i = 0; i < 1300; ++i) {  // 130 s
+        if (singer.update(0.1f, dry).chirp_now) {
+            ++chirps;
+        }
+    }
+    CHECK(chirps >= 3);
+
+    // ...never at night, and never with eyes underwater.
+    AmbientDirector quiet_night(5);
+    AmbientState dark = dry;
+    dark.daylight = 0.0f;
+    int night_chirps = 0;
+    for (int i = 0; i < 600; ++i) {
+        if (quiet_night.update(0.1f, dark).chirp_now) {
+            ++night_chirps;
+        }
+    }
+    CHECK(night_chirps == 0);
+
+    AmbientDirector quiet_wet(5);
+    int wet_chirps = 0;
+    for (int i = 0; i < 600; ++i) {
+        if (quiet_wet.update(0.1f, wet).chirp_now) {
+            ++wet_chirps;
+        }
+    }
+    CHECK(wet_chirps == 0);
+}
+
+TEST_CASE("Ambient director is deterministic per seed (P2 ambient)") {
+    AmbientState state{};
+    state.daylight = 0.8f;
+    state.wind_base = 0.6f;
+    state.near_water = true;
+    AmbientDirector a(99);
+    AmbientDirector b(99);
+    AmbientLevels la;
+    AmbientLevels lb;
+    for (int i = 0; i < 300; ++i) {
+        la = a.update(0.1f, state);
+        lb = b.update(0.1f, state);
+        CHECK(la.chirp_now == lb.chirp_now);
+    }
+    CHECK(la.wind_volume == lb.wind_volume);
+    CHECK(la.water_volume == lb.water_volume);
+}
+
+TEST_CASE("Sprint kicks the render FOV and releases (P2 feel)") {
+    World world = make_flight_world();
+    Player player(Vec3{8.5f, 35.0f, 8.5f}, 90.0f);  // flying, facing +X
+    player.set_flying(true);
+    CHECK(is_near(player.render_fov_degrees(), 75.0f));
+
+    PlayerInput sprint{};
+    sprint.forward = true;
+    sprint.sprint = true;
+    run_steps(player, world, sprint, 90);  // 1.5 s at fly-sprint speed
+    CHECK(player.render_fov_degrees() > 82.0f);  // base 75 + ~8 kick
+
+    run_steps(player, world, PlayerInput{}, 180);  // released: eases back
+    CHECK(player.render_fov_degrees() < 76.0f);
+}
+
+TEST_CASE("Landing registers impact, hurts on big falls, can kill (P2 feel)") {
+    World world = make_flight_world();
+
+    // ~1-block drop: registers, but below the safe-landing speed.
+    Player small(Vec3{8.5f, 11.0f, 8.5f});
+    run_steps(small, world, PlayerInput{}, 120);
+    REQUIRE(small.on_ground());
+    const float small_impact = small.consume_landing_impact();
+    CHECK(small_impact > 5.0f);
+    CHECK(small_impact < 12.0f);
+    CHECK(small.consume_landing_impact() == 0.0f);  // consumed
+    CHECK(is_near(small.health(), Player::kMaxHealth));
+
+    // Terminal-velocity fall: lands at 50 blocks/s, takes 18 hp, survives.
+    Player big(Vec3{8.5f, 60.0f, 8.5f});
+    run_steps(big, world, PlayerInput{}, 600);
+    REQUIRE(big.on_ground());
+    const float impact = big.consume_landing_impact();
+    CHECK(is_near(impact, 50.0f, 2.0f));
+    CHECK(big.health() > 0.0f);
+    CHECK(big.health() < 5.0f);
+    CHECK(big.death_cause() == Player::DeathCause::None);
+
+    // A second such fall is lethal, and the cause records the fall.
+    big.set_position(Vec3{8.5f, 60.0f, 8.5f});
+    run_steps(big, world, PlayerInput{}, 600);
+    REQUIRE(big.dead());
+    CHECK(big.death_cause() == Player::DeathCause::Fall);
+}
+
+TEST_CASE("Landing dip kicks the render pose then settles (P2 feel)") {
+    World world = make_flight_world();
+    Player player(Vec3{8.5f, 16.0f, 8.5f});  // ~6-block fall, impact ~19
+    int guard = 0;
+    while (!player.on_ground() && guard++ < 600) {
+        run_steps(player, world, PlayerInput{}, 1);
+    }
+    REQUIRE(player.on_ground());
+    // Dip active right after touchdown: rendered eye below the true eye.
+    CHECK(player.render_pose(1.0f).eye.y < player.eye_position().y - 0.01f);
+
+    run_steps(player, world, PlayerInput{}, 180);  // 3 s: spring settles
+    CHECK(is_near(player.render_pose(1.0f).eye.y, player.eye_position().y,
+                  0.02f));
+}
+
+TEST_CASE("Landing dust spawns a flat puff scaled by strength (P2 feel)") {
+    ParticleSystem system(3);
+    system.spawn_landing_dust(Vec3{}, BlockType::Dirt, 1.0f);
+    CHECK(system.alive_count() == 24u);  // 6 + 18 at full strength
+    for (const Particle& particle : system.particles()) {
+        // Flat puff: modest upward bias vs. the wide horizontal spread.
+        CHECK(particle.velocity.y >
+              0.0f);  // up_lo 0.02 * speed is still positive
+        CHECK(particle.velocity.y <= 0.35f * 3.6f + 0.01f);
+        CHECK(particle.r > particle.g);  // dirt palette stays brown
+    }
+
+    ParticleSystem gentle(3);
+    gentle.spawn_landing_dust(Vec3{}, BlockType::Dirt, 0.0f);
+    CHECK(gentle.alive_count() == 6u);
+}
+
+TEST_CASE("Sun and moon directions track the phase (P2 sky bodies)") {
+    DayCycle cycle;
+
+    cycle.phase = 0.0f;  // sunrise: east horizon
+    Vec3 sun = cycle.sun_direction();
+    CHECK(sun.x > 0.9f);
+    CHECK(is_near(sun.y, 0.0f, 0.01f));
+
+    cycle.phase = 0.25f;  // noon: overhead (with the southern tilt)
+    sun = cycle.sun_direction();
+    CHECK(sun.y > 0.95f);
+    CHECK(std::fabs(sun.x) < 0.05f);
+
+    cycle.phase = 0.5f;  // sunset: west horizon
+    sun = cycle.sun_direction();
+    CHECK(sun.x < -0.9f);
+    CHECK(is_near(sun.y, 0.0f, 0.01f));
+
+    cycle.phase = 0.75f;  // midnight: below
+    sun = cycle.sun_direction();
+    CHECK(sun.y < -0.95f);
+
+    // Unit length and exactly opposite the moon at every phase.
+    for (const float phase : {0.1f, 0.3f, 0.62f, 0.9f}) {
+        cycle.phase = phase;
+        CHECK(is_near(length(cycle.sun_direction()), 1.0f, 0.001f));
+        CHECK(is_near(length(cycle.moon_direction()), 1.0f, 0.001f));
+        CHECK(is_near(dot(cycle.sun_direction(), cycle.moon_direction()),
+                      -1.0f, 0.001f));
+        // The vertical component agrees in sign with sun_elevation().
+        const bool elev_up = cycle.sun_elevation() > 0.05f;
+        const bool elev_down = cycle.sun_elevation() < -0.05f;
+        if (elev_up) {
+            CHECK(cycle.sun_direction().y > 0.0f);
+        }
+        if (elev_down) {
+            CHECK(cycle.sun_direction().y < 0.0f);
+        }
+    }
+}
+
+TEST_CASE("Star field is unit, deterministic, and seed-varied (P2 sky bodies)") {
+    const std::vector<Vec3> stars = star_directions(700, 20240);
+    REQUIRE(stars.size() == 700u);
+    for (const Vec3& star : stars) {
+        CHECK(is_near(length(star), 1.0f, 0.001f));
+    }
+
+    const std::vector<Vec3> again = star_directions(700, 20240);
+    CHECK(again.front().x == stars.front().x);
+    CHECK(again.back().z == stars.back().z);
+
+    const std::vector<Vec3> other = star_directions(700, 7);
+    int differing = 0;
+    for (std::size_t i = 0; i < stars.size(); ++i) {
+        if (dot(other[i], stars[i]) < 0.999f) {
+            ++differing;
+        }
+    }
+    CHECK(differing > 100);  // the seed visibly reshuffles the field
+
+    CHECK(star_directions(0, 1).empty());
+    CHECK(star_directions(1, 1).size() == 1u);
+}
+
+TEST_CASE("Viewmodel bob follows walking and settles idle (P2 viewmodel)") {
+    ViewmodelAnimator animator;
+    const ViewmodelPose idle = animator.pose(0.0f);
+    CHECK(idle.bob_up == 0.0f);
+    CHECK(idle.bob_right == 0.0f);
+    CHECK(idle.swing_angle_degrees == 0.0f);
+    CHECK(idle.right_offset > 0.5f);  // rest placement bottom-right
+
+    float max_bob = 0.0f;
+    for (int i = 0; i < 240; ++i) {  // 4 s walking at 5 blocks/s
+        animator.update(1.0f / 60.0f, 5.0f, true);
+        max_bob = std::max(max_bob, animator.pose(0.0f).bob_up);
+    }
+    CHECK(max_bob > 0.03f);
+    CHECK(animator.bob_phase() > 10.0f);  // phase advanced with distance
+
+    for (int i = 0; i < 180; ++i) {  // stand still: bob blend decays
+        animator.update(1.0f / 60.0f, 0.0f, true);
+    }
+    CHECK(animator.pose(0.0f).bob_up < 0.005f);
+
+    // Airborne: phase freezes and bob fades even at speed.
+    animator.update(1.0f / 60.0f, 5.0f, true);
+    const float phase_before = animator.bob_phase();
+    for (int i = 0; i < 120; ++i) {
+        animator.update(1.0f / 60.0f, 5.0f, false);
+    }
+    CHECK(animator.bob_phase() == phase_before);
+    CHECK(animator.pose(0.0f).bob_up < 0.005f);
+}
+
+TEST_CASE("Viewmodel swing chops and recovers; sway breathes (P2 viewmodel)") {
+    ViewmodelAnimator animator;
+    animator.trigger_swing();
+    CHECK(animator.swing_t() == 0.0f);
+    animator.update(0.14f, 0.0f, false);  // half-way: sin(pi/2) = 1
+    const ViewmodelPose mid = animator.pose(0.0f);
+    CHECK(mid.swing_angle_degrees > 30.0f);
+    CHECK(mid.swing_forward > 0.08f);
+
+    animator.update(0.3f, 0.0f, false);  // swing finished
+    const ViewmodelPose done = animator.pose(0.0f);
+    CHECK(is_near(done.swing_angle_degrees, 0.0f, 0.001f));
+    CHECK(is_near(done.swing_forward, 0.0f, 0.001f));
+
+    // Idle sway varies with time but stays small.
+    const float a = animator.pose(0.0f).right_offset;
+    const float b = animator.pose(1.2f).right_offset;  // sway peak
+    CHECK(std::fabs(a - b) > 0.002f);
+    CHECK(std::fabs(b - 0.55f) < 0.05f);
+}
+
+TEST_CASE("Mining tracker accumulates, breaks, and resets (P2 mining)") {
+    using B = BlockType;
+    // Hardness ordering: stone slowest, leaves near-instant.
+    CHECK(MiningTracker::break_seconds(B::Stone) >
+          MiningTracker::break_seconds(B::Planks));
+    CHECK(MiningTracker::break_seconds(B::Grass) >
+          MiningTracker::break_seconds(B::Glass));
+    CHECK(MiningTracker::break_seconds(B::Leaves) > 0.0f);
+    CHECK(MiningTracker::break_seconds(B::Air) == 0.0f);
+
+    MiningTracker tracker;
+    const MineTarget stone{5, 10, 5, B::Stone, true};
+    CHECK(tracker.crack_stage() == -1);
+    CHECK_FALSE(tracker.update(0.1f, true, stone));
+    CHECK(is_near(tracker.progress(), 0.1f / 0.6f, 0.01f));
+    CHECK(tracker.crack_stage() >= 0);
+    // 0.6 s total: five more 0.1 s frames; the fifth completes it.
+    for (int i = 0; i < 4; ++i) {
+        CHECK_FALSE(tracker.update(0.1f, true, stone));
+    }
+    CHECK(tracker.update(0.1f, true, stone));  // break frame
+    CHECK(is_near(tracker.progress(), 0.0f));   // restarted for next block
+    CHECK(tracker.crack_stage() == -1);
+
+    // Releasing mid-mine drops progress.
+    tracker.update(0.3f, true, stone);
+    CHECK(tracker.progress() > 0.4f);
+    CHECK_FALSE(tracker.update(0.016f, false, stone));
+    CHECK(tracker.progress() == 0.0f);
+    CHECK(tracker.crack_stage() == -1);
+
+    // Switching cells restarts on the new block; mid-progress reads ~5+.
+    tracker.update(0.3f, true, stone);
+    const MineTarget dirt{6, 10, 5, B::Dirt, true};
+    CHECK_FALSE(tracker.update(0.2f, true, dirt));  // dirt needs 0.25 s
+    CHECK(is_near(tracker.progress(), 0.8f, 0.01f));
+    CHECK(tracker.crack_stage() >= 7);
+
+    // Same cell, different block (the block behind broke): restart.
+    const MineTarget dirt_as_stone{6, 10, 5, B::Stone, true};
+    CHECK_FALSE(tracker.update(0.1f, true, dirt_as_stone));
+    CHECK(is_near(tracker.progress(), 0.1f / 0.6f, 0.01f));
+
+    // Losing the target resets; invalid target never breaks.
+    const MineTarget none{};
+    CHECK_FALSE(tracker.update(0.1f, true, none));
+    CHECK(tracker.progress() == 0.0f);
+    CHECK_FALSE(tracker.update(1.0f, true, none));
+}
+
+TEST_CASE("Instant blocks break on the first held frame (P2 mining)") {
+    MiningTracker tracker;
+    const MineTarget leaves{0, 0, 0, BlockType::Leaves, true};
+    // Leaves have a small but non-zero time; a long frame completes them.
+    CHECK(tracker.update(0.2f, true, leaves));
+
+    MiningTracker instant;
+    const MineTarget air{0, 0, 0, BlockType::Air, true};
+    CHECK(instant.update(0.016f, true, air));  // zero hardness: immediate
+
+    // Crack stage sweeps 0..9 across a full mine.
+    MiningTracker sweeper;
+    const MineTarget stone{1, 2, 3, BlockType::Stone, true};
+    int previous = -1;
+    for (int i = 0; i < 11; ++i) {
+        sweeper.update(0.05f, true, stone);  // 0.5 s of 0.6 s needed
+        const int stage = sweeper.crack_stage();
+        CHECK(stage >= previous);
+        previous = stage;
+    }
+    CHECK(previous >= 8);
+}
+
+TEST_CASE("Crack strip grows monotonically with stage (P2 mining)") {
+    const AtlasPixels strip = generate_crack_strip();
+    CHECK(strip.width == 160);
+    CHECK(strip.height == 16);
+    REQUIRE(strip.rgba.size() == static_cast<std::size_t>(160 * 16 * 4));
+
+    const auto opaque_count = [&strip](int stage) {
+        int count = 0;
+        for (int py = 0; py < 16; ++py) {
+            for (int px = 0; px < 16; ++px) {
+                const std::size_t idx = static_cast<std::size_t>(
+                    (py * strip.width + stage * 16 + px) * 4 + 3);
+                if (strip.rgba[idx] > 0) {
+                    ++count;
+                }
+            }
+        }
+        return count;
+    };
+    int previous = -1;
+    for (int stage = 0; stage < 10; ++stage) {
+        const int count = opaque_count(stage);
+        CHECK(count > previous);  // strictly growing crackle
+        previous = count;
+    }
+    CHECK(opaque_count(0) > 0);     // centre cracks from the first stage
+    CHECK(opaque_count(9) > 100);   // final stage covers much of the tile
+
+    const auto alpha_at = [&strip](int stage, int px, int py) {
+        return strip.rgba[static_cast<std::size_t>(
+            (py * strip.width + stage * 16 + px) * 4 + 3)];
+    };
+    CHECK(alpha_at(9, 7, 7) == 215);  // centre fully cracked at the end
+    CHECK(alpha_at(9, 0, 0) == 0);    // corners never crack
+
+    const AtlasPixels again = generate_crack_strip();
+    CHECK(again.rgba == strip.rgba);  // deterministic
+}
+
+TEST_CASE("Weather director cycles clear/rain with eased amount (P2 weather)") {
+    WeatherDirector director(42);
+    CHECK(director.kind() == WeatherKind::Clear);
+    CHECK(director.rain_amount() == 0.0f);
+
+    bool saw_rain = false;
+    bool saw_full = false;
+    bool saw_clear_again = false;
+    for (int i = 0; i < 2400; ++i) {  // 1200 s at 2 Hz steps
+        director.update(0.5f);
+        CHECK(director.rain_amount() >= 0.0f);
+        CHECK(director.rain_amount() <= 1.0f);
+        if (director.raining()) {
+            saw_rain = true;
+            if (director.rain_amount() > 0.9f) {
+                saw_full = true;
+            }
+        } else if (saw_rain && director.rain_amount() < 0.05f) {
+            saw_clear_again = true;
+        }
+    }
+    CHECK(saw_rain);
+    CHECK(saw_full);
+    CHECK(saw_clear_again);
+
+    // Deterministic per seed.
+    WeatherDirector a(7);
+    WeatherDirector b(7);
+    for (int i = 0; i < 400; ++i) {
+        a.update(0.25f);
+        b.update(0.25f);
+    }
+    CHECK(a.kind() == b.kind());
+    CHECK(a.rain_amount() == b.rain_amount());
+}
+
+TEST_CASE("Rain drop field is gated, bounded, and deterministic (P2 weather)") {
+    CHECK(build_rain_drops(1, 0, 64, 0, 0.0f, 0.0f, true).empty());
+    CHECK(build_rain_drops(1, 0, 64, 0, 1.0f, 0.0f, false).empty());
+
+    const std::vector<RainDrop> drops =
+        build_rain_drops(99, 10, 64, -20, 1.0f, 3.25f, true);
+    REQUIRE(!drops.empty());
+    CHECK(drops.size() > 1000u);  // most of the 49x49 field at full amount
+
+    float nearest_intensity = 0.0f;
+    float farthest_intensity = 1.0f;
+    for (const RainDrop& drop : drops) {
+        CHECK(std::fabs(drop.x - 10.0f) <= kRainRadiusCells + 1.0f);
+        CHECK(std::fabs(drop.z + 20.0f) <= kRainRadiusCells + 1.0f);
+        CHECK(drop.y >= 64.0f - kRainFallHeight);
+        CHECK(drop.y <= 64.0f + kRainTopOffset + 0.001f);
+        CHECK(drop.intensity >= 0.0f);
+        CHECK(drop.intensity <= 1.0f);
+        const float dist2 = (drop.x - 10.0f) * (drop.x - 10.0f) +
+                            (drop.z + 20.0f) * (drop.z + 20.0f);
+        if (dist2 < 4.0f) {
+            nearest_intensity = std::max(nearest_intensity, drop.intensity);
+        }
+        if (dist2 > 400.0f) {
+            farthest_intensity = std::min(farthest_intensity, drop.intensity);
+        }
+    }
+    CHECK(nearest_intensity > 0.8f);   // centre drops are opaque-ish
+    CHECK(farthest_intensity < 0.25f);  // edge drops fade away
+
+    // Partial amount thins the field.
+    const std::vector<RainDrop> thin =
+        build_rain_drops(99, 10, 64, -20, 0.3f, 3.25f, true);
+    CHECK(thin.size() < drops.size() / 2u);
+
+    // Deterministic rebuild.
+    const std::vector<RainDrop> again =
+        build_rain_drops(99, 10, 64, -20, 1.0f, 3.25f, true);
+    REQUIRE(again.size() == drops.size());
+    CHECK(again.front().x == drops.front().x);
+    CHECK(again.front().y == drops.front().y);
+    CHECK(again.back().intensity == drops.back().intensity);
+
+    // Time moves the streaks down (same cell, later time -> lower y for
+    // at least the drops that have not wrapped).
+    const std::vector<RainDrop> later =
+        build_rain_drops(99, 10, 64, -20, 1.0f, 3.75f, true);
+    REQUIRE(later.size() == drops.size());
+    int lowered = 0;
+    for (std::size_t i = 0; i < drops.size(); ++i) {
+        if (later[i].y < drops[i].y) {
+            ++lowered;
+        }
+    }
+    CHECK(lowered > 0);
 }
