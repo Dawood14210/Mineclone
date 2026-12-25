@@ -10,7 +10,8 @@ namespace cubestead::game {
 namespace {
 
 constexpr std::array<char, 4> kSaveMagic{'C', 'U', 'B', 'E'};
-constexpr std::uint32_t kSaveVersion = 1u;
+constexpr std::uint32_t kSaveVersion = 2u;        // written today
+constexpr std::uint32_t kOldestSaveVersion = 1u;  // still readable
 constexpr std::uint32_t kMaxNameLength = 256u;
 constexpr std::uint32_t kMaxEditedChunks = 100000u;
 
@@ -56,6 +57,9 @@ bool save_game(const std::filesystem::path& path, const SaveData& data) {
         ok = ok && write_pod(out, value);
     }
     ok = ok && write_pod(out, data.hotbar_index);
+    for (const BlockType slot : data.hotbar_slots) {
+        ok = ok && write_pod(out, static_cast<std::uint32_t>(slot));
+    }
     ok = ok && write_pod(out, data.settings.render_radius);
     ok = ok && write_pod(out, data.settings.mouse_sensitivity);
     ok = ok && write_pod(out, data.settings.fov_degrees);
@@ -93,8 +97,9 @@ std::optional<SaveData> load_game(const std::filesystem::path& path) {
 
     std::uint32_t version = 0;
     std::uint32_t name_length = 0;
-    if (!read_pod(in, version) || version != kSaveVersion ||
-        !read_pod(in, name_length) || name_length > kMaxNameLength) {
+    if (!read_pod(in, version) || version < kOldestSaveVersion ||
+        version > kSaveVersion || !read_pod(in, name_length) ||
+        name_length > kMaxNameLength) {
         return std::nullopt;
     }
 
@@ -122,8 +127,24 @@ std::optional<SaveData> load_game(const std::filesystem::path& path) {
     data.yaw_degrees = position_values[3];
     data.pitch_degrees = position_values[4];
 
-    if (!read_pod(in, data.hotbar_index) ||
-        !read_pod(in, data.settings.render_radius) ||
+    if (!read_pod(in, data.hotbar_index)) {
+        return std::nullopt;
+    }
+    if (version >= 2u) {
+        // Hotbar contents (v2+). Invalid entries keep the factory default
+        // already in `data` (SaveData's member initializer).
+        for (std::size_t i = 0; i < kHotbarSlotCount; ++i) {
+            std::uint32_t raw = 0;
+            if (!read_pod(in, raw)) {
+                return std::nullopt;
+            }
+            if (raw >= 1u &&
+                raw < static_cast<std::uint32_t>(BlockType::Count)) {
+                data.hotbar_slots[i] = static_cast<BlockType>(raw);
+            }
+        }
+    }
+    if (!read_pod(in, data.settings.render_radius) ||
         !read_pod(in, data.settings.mouse_sensitivity) ||
         !read_pod(in, data.settings.fov_degrees)) {
         return std::nullopt;

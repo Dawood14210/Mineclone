@@ -7,19 +7,23 @@
 // the edited chunks (see ChunkStreamer::set_edited_chunks) replace the
 // generated blocks for their coords.
 //
-// Binary format v1 (all little-endian-host native PODs, written plainly):
-//   char[4] magic "CUBE", uint32 version (= 1)
+// Binary format (all little-endian-host native PODs, written plainly):
+//   char[4] magic "CUBE", uint32 version (2 written, 1 still readable)
 //   uint32 name_length, name bytes (no NUL)
 //   int32  seed
 //   float[5] player x, y, z, yaw_degrees, pitch_degrees
 //   uint32 hotbar_index
+//   v2 only: uint32 hotbar_slots[9] (BlockType values; invalid entries
+//            load as the factory default for that slot)
 //   int32  render_radius, float mouse_sensitivity, float fov_degrees
 //   uint32 edited_chunk_count
 //   per edited chunk: int32 chunk_x, int32 chunk_z, kChunkVolume block
 //   bytes (BlockType values; unknown values load as Air)
 //
-// Loads are defensive: wrong magic/version, implausible counts, or a
-// truncated stream all yield std::nullopt instead of partial data.
+// Loads are defensive: wrong magic/unsupported version, implausible
+// counts, or a truncated stream all yield std::nullopt instead of
+// partial data. Version 1 saves (pre-hotbar-slots) load with default
+// slots.
 
 #include <cstddef>
 #include <cstdint>
@@ -29,6 +33,7 @@
 #include <unordered_map>
 
 #include "chunk.hpp"
+#include "hotbar.hpp"
 #include "vec3.hpp"
 #include "world.hpp"  // ChunkCoordHash
 
@@ -47,6 +52,9 @@ struct SaveData {
     float yaw_degrees = 0.0f;
     float pitch_degrees = 0.0f;
     unsigned int hotbar_index = 0;
+    // Hotbar contents (inventory assignments); factory defaults unless the
+    // player rearranged them. v1 saves load with these defaults.
+    std::array<BlockType, kHotbarSlotCount> hotbar_slots = default_hotbar_slots();
     GameSettings settings{};
     // Full block data per edited chunk, keyed by chunk coord.
     std::unordered_map<ChunkCoord, Chunk, ChunkCoordHash> edited_chunks;
