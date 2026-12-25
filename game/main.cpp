@@ -60,6 +60,7 @@
 #include "block.hpp"
 #include "chunk.hpp"
 #include "clouds.hpp"
+#include "particles.hpp"
 #include "day_cycle.hpp"
 #include "chunk_streamer.hpp"
 #include "editing.hpp"
@@ -229,6 +230,7 @@ struct Session {
     Hotbar hotbar;
     DayCycle day_cycle;  // sun phase (P2), restored from the save
     float cloud_drift_cells = 0.0f;  // cloud pattern offset (P2 extra)
+    cubestead::game::ParticleSystem particles;  // debris bursts (P2 extra)
     int seed = 1337;
     std::string world_name = "My World";
     bool unsaved_edits = false;
@@ -602,6 +604,50 @@ namespace {
 // test stays on (terrain occludes clouds), depth write off; the
 // day/night tint multiplies the baked face shading like the world
 // passes. Call between BeginMode3D/EndMode3D.
+// Block debris particles (P2 extra): camera-facing quads (billboards)
+// on the render pose's right/up axes, day/night tint folded into the
+// baked colours, alpha fading with each particle's remaining life.
+void draw_particles(const cubestead::game::ParticleSystem& system,
+                    const cubestead::engine::Vec3& right,
+                    const cubestead::engine::Vec3& up, const Color& tint) {
+    const std::vector<cubestead::game::Particle>& particles =
+        system.particles();
+    if (particles.empty()) {
+        return;
+    }
+    const auto mul = [](unsigned char a, unsigned char b) {
+        return static_cast<unsigned char>(
+            (static_cast<unsigned>(a) * static_cast<unsigned>(b)) / 255u);
+    };
+    BeginBlendMode(BLEND_ALPHA);
+    rlDisableDepthMask();
+    rlSetTexture(0);
+    rlBegin(RL_TRIANGLES);
+    for (const cubestead::game::Particle& particle : particles) {
+        const unsigned char alpha = mul(particle.effective_alpha(), tint.a);
+        if (alpha == 0) {
+            continue;
+        }
+        const float h = particle.half_size;
+        const cubestead::engine::Vec3& centre = particle.position;
+        const cubestead::engine::Vec3 bl = centre - right * h - up * h;
+        const cubestead::engine::Vec3 br = centre + right * h - up * h;
+        const cubestead::engine::Vec3 tr = centre + right * h + up * h;
+        const cubestead::engine::Vec3 tl = centre - right * h + up * h;
+        rlColor4ub(mul(particle.r, tint.r), mul(particle.g, tint.g),
+                   mul(particle.b, tint.b), alpha);
+        rlVertex3f(bl.x, bl.y, bl.z);
+        rlVertex3f(br.x, br.y, br.z);
+        rlVertex3f(tr.x, tr.y, tr.z);
+        rlVertex3f(bl.x, bl.y, bl.z);
+        rlVertex3f(tr.x, tr.y, tr.z);
+        rlVertex3f(tl.x, tl.y, tl.z);
+    }
+    rlEnd();
+    rlEnableDepthMask();
+    EndBlendMode();
+}
+
 void draw_cloud_layer(std::uint32_t seed, float drift_cells,
                       const cubestead::engine::Vec3& eye, const Color& tint) {
     const int centre_x = static_cast<int>(std::floor(eye.x));
@@ -770,6 +816,7 @@ int main() {
                 session->day_cycle.advance(delta);  // the sun marches on
                 session->cloud_drift_cells +=
                     delta * cubestead::game::kCloudDriftCellsPerSecond;
+                session->particles.update(delta);
 
                 // Footsteps: every ~2.2 blocks travelled while grounded.
                 const Vec3 feet_now = session->player.position();
@@ -819,6 +866,17 @@ int main() {
                             sfx.play_break();
                         } else {
                             sfx.play_place();
+                        }
+                        const Vec3 edit_centre{
+                            static_cast<float>(edit.block_x) + 0.5f,
+                            static_cast<float>(edit.block_y) + 0.5f,
+                            static_cast<float>(edit.block_z) + 0.5f};
+                        if (edit_is_break) {
+                            session->particles.spawn_block_break(edit_centre,
+                                                                 edit.previous);
+                        } else {
+                            session->particles.spawn_block_place(edit_centre,
+                                                                 edit.current);
                         }
                         session->streamer.record_edit(edit.chunk);
                         session->unsaved_edits = true;
@@ -871,6 +929,8 @@ int main() {
         draw_cloud_layer(static_cast<std::uint32_t>(session->seed),
                          session->cloud_drift_cells, pose.eye,
                          to_raylib_color(session->day_cycle.sun_tint()));
+        draw_particles(session->particles, pose.right, pose.up,
+                       to_raylib_color(session->day_cycle.sun_tint()));
         EndMode3D();
 
         if (state == AppState::Playing && !inventory_open) {
