@@ -10,7 +10,7 @@ namespace cubestead::game {
 namespace {
 
 constexpr std::array<char, 4> kSaveMagic{'C', 'U', 'B', 'E'};
-constexpr std::uint32_t kSaveVersion = 2u;        // written today
+constexpr std::uint32_t kSaveVersion = 3u;        // written today
 constexpr std::uint32_t kOldestSaveVersion = 1u;  // still readable
 constexpr std::uint32_t kMaxNameLength = 256u;
 constexpr std::uint32_t kMaxEditedChunks = 100000u;
@@ -63,6 +63,7 @@ bool save_game(const std::filesystem::path& path, const SaveData& data) {
     ok = ok && write_pod(out, data.settings.render_radius);
     ok = ok && write_pod(out, data.settings.mouse_sensitivity);
     ok = ok && write_pod(out, data.settings.fov_degrees);
+    ok = ok && write_pod(out, data.day_phase);
     const std::uint32_t edited_count =
         static_cast<std::uint32_t>(data.edited_chunks.size());
     ok = ok && write_pod(out, edited_count);
@@ -148,6 +149,16 @@ std::optional<SaveData> load_game(const std::filesystem::path& path) {
         !read_pod(in, data.settings.mouse_sensitivity) ||
         !read_pod(in, data.settings.fov_degrees)) {
         return std::nullopt;
+    }
+    if (version >= 3u) {
+        float phase = 0.0f;
+        if (!read_pod(in, phase)) {
+            return std::nullopt;
+        }
+        // Keep only sane phases; anything else restarts at dawn default.
+        if (phase >= 0.0f && phase < 1.0f) {
+            data.day_phase = phase;
+        }
     }
     if (data.hotbar_index >= 9u) {  // 9 hotbar slots; clamp junk values
         data.hotbar_index = 8u;

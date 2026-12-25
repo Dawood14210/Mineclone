@@ -47,6 +47,7 @@ SaveData make_sample_save() {
     data.settings.render_radius = 6;
     data.settings.mouse_sensitivity = 0.25f;
     data.settings.fov_degrees = 90.0f;
+    data.day_phase = 0.62f;
 
     Chunk first(ChunkCoord{-2, 3});
     first.set(15, 127, 15, BlockType::Glass);
@@ -104,6 +105,7 @@ TEST_CASE("Save file round-trips seed, player, settings and edited chunks") {
     CHECK(loaded->settings.render_radius == 6);
     CHECK(is_near(loaded->settings.mouse_sensitivity, 0.25f));
     CHECK(is_near(loaded->settings.fov_degrees, 90.0f));
+    CHECK(is_near(loaded->day_phase, 0.62f));
 
     REQUIRE(loaded->edited_chunks.size() == 2u);
     const auto first = loaded->edited_chunks.find(ChunkCoord{-2, 3});
@@ -186,6 +188,7 @@ TEST_CASE("Version 1 saves load with default hotbar slots") {
     CHECK(is_near(loaded->player_position.x, -1.5f));
     CHECK(is_near(loaded->yaw_degrees, 45.0f));
     CHECK(loaded->hotbar_slots == default_hotbar_slots());
+    CHECK(is_near(loaded->day_phase, DayCycle::kStartPhase));  // v1 default
 
     std::filesystem::remove(path, ec);
 }

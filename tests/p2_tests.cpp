@@ -8,6 +8,7 @@
 #include <cmath>
 
 #include "chunk.hpp"
+#include "day_cycle.hpp"
 #include "player.hpp"
 #include "vec3.hpp"
 #include "world.hpp"
@@ -265,4 +266,59 @@ TEST_CASE("Flight overrides swimming") {
     CHECK(player.flying());
     CHECK_FALSE(player.in_water());
     CHECK(is_near(player.position().y, 12.0f));  // hovering, not sinking
+}
+
+TEST_CASE("Day cycle wraps, lights noon and midnight (P2)") {
+    DayCycle cycle;
+    cycle.phase = 0.99f;
+    cycle.advance(DayCycle::kDayLengthSeconds * 0.02f);
+    CHECK(is_near(cycle.phase, 0.01f, 0.002f));
+    cycle.advance(0.0f);
+    cycle.advance(-5.0f);
+    CHECK(is_near(cycle.phase, 0.01f, 0.002f));  // non-positive dt ignored
+
+    // Noon: full daylight, classic sky, untinted light.
+    cycle.phase = 0.25f;
+    CHECK(is_near(cycle.sun_elevation(), 1.0f, 1e-3f));
+    CHECK(is_near(cycle.daylight(), 1.0f, 1e-3f));
+    const SkyColor noon_sky = cycle.sky_color();
+    CHECK(is_near(noon_sky.r, 0.40f, 0.01f));
+    CHECK(is_near(noon_sky.g, 0.75f, 0.01f));
+    CHECK(is_near(noon_sky.b, 1.00f, 0.01f));
+    const SkyColor noon_tint = cycle.sun_tint();
+    CHECK(is_near(noon_tint.r, 1.0f, 0.01f));
+    CHECK(is_near(noon_tint.g, 1.0f, 0.01f));
+    CHECK(is_near(noon_tint.b, 1.0f, 0.01f));
+    CHECK(cycle.hour_of_day() == 12);
+    CHECK(cycle.minute_of_day() == 720);  // minutes since midnight
+
+    // Midnight: no daylight, near-black sky, dim blue tint.
+    cycle.phase = 0.75f;
+    CHECK(is_near(cycle.daylight(), 0.0f, 1e-3f));
+    const SkyColor night_sky = cycle.sky_color();
+    CHECK(night_sky.r < 0.05f);
+    CHECK(night_sky.b < 0.12f);
+    const SkyColor night_tint = cycle.sun_tint();
+    CHECK(night_tint.b > night_tint.r);  // blue moonlight
+    CHECK(night_tint.g < 0.5f);
+    CHECK(cycle.hour_of_day() == 0);
+
+    // Sunrise/sunset are warm; clock reads 06:00 / 18:00.
+    cycle.phase = 0.0f;
+    CHECK(cycle.hour_of_day() == 6);
+    CHECK(cycle.minute_of_day() == 360);
+    const SkyColor dawn_sky = cycle.sky_color();
+    CHECK(dawn_sky.r > dawn_sky.b);
+    cycle.phase = 0.5f;
+    CHECK(cycle.hour_of_day() == 18);
+
+    // Morning brightens monotonically toward noon (before saturating).
+    cycle.phase = 0.02f;
+    const float early = cycle.daylight();
+    cycle.phase = 0.06f;
+    CHECK(cycle.daylight() > early);
+
+    // Start phase is a morning value.
+    cycle.phase = DayCycle::kStartPhase;
+    CHECK(cycle.hour_of_day() == 7);
 }

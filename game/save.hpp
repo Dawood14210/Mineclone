@@ -8,7 +8,7 @@
 // generated blocks for their coords.
 //
 // Binary format (all little-endian-host native PODs, written plainly):
-//   char[4] magic "CUBE", uint32 version (2 written, 1 still readable)
+//   char[4] magic "CUBE", uint32 version (3 written, 1-2 still readable)
 //   uint32 name_length, name bytes (no NUL)
 //   int32  seed
 //   float[5] player x, y, z, yaw_degrees, pitch_degrees
@@ -16,14 +16,15 @@
 //   v2 only: uint32 hotbar_slots[9] (BlockType values; invalid entries
 //            load as the factory default for that slot)
 //   int32  render_radius, float mouse_sensitivity, float fov_degrees
+//   v3 only: float day_phase (sun cycle position, [0,1))
 //   uint32 edited_chunk_count
 //   per edited chunk: int32 chunk_x, int32 chunk_z, kChunkVolume block
 //   bytes (BlockType values; unknown values load as Air)
 //
 // Loads are defensive: wrong magic/unsupported version, implausible
 // counts, or a truncated stream all yield std::nullopt instead of
-// partial data. Version 1 saves (pre-hotbar-slots) load with default
-// slots.
+// partial data. Older saves load missing fields (hotbar slots, day
+// phase) with their defaults.
 
 #include <cstddef>
 #include <cstdint>
@@ -33,6 +34,7 @@
 #include <unordered_map>
 
 #include "chunk.hpp"
+#include "day_cycle.hpp"
 #include "hotbar.hpp"
 #include "vec3.hpp"
 #include "world.hpp"  // ChunkCoordHash
@@ -56,6 +58,7 @@ struct SaveData {
     // player rearranged them. v1 saves load with these defaults.
     std::array<BlockType, kHotbarSlotCount> hotbar_slots = default_hotbar_slots();
     GameSettings settings{};
+    float day_phase = engine::DayCycle::kStartPhase;  // sun cycle (P2)
     // Full block data per edited chunk, keyed by chunk coord.
     std::unordered_map<ChunkCoord, Chunk, ChunkCoordHash> edited_chunks;
 };

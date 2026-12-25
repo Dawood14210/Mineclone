@@ -41,6 +41,7 @@ find_package(Threads REQUIRED)
 add_library(cubestead_engine STATIC
     engine/free_camera.cpp
     engine/fps_counter.cpp
+    engine/day_cycle.cpp
     engine/frustum.cpp
     engine/job_system.cpp
     engine/voxel_raycast.cpp)

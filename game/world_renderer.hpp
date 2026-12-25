@@ -57,6 +57,12 @@ public:
     }
     [[nodiscard]] std::size_t chunk_count() const noexcept { return chunks_.size(); }
     [[nodiscard]] std::size_t total_faces() const noexcept { return total_faces_; }
+    // Sets the material diffuse tint multiplied into every fragment
+    // (day/night cycle). White (the default) leaves colours untouched.
+    void set_tint(Color tint) {
+        material_.maps[MATERIAL_MAP_DIFFUSE].color = tint;
+    }
+
     // Chunks drawn by the most recent draw() call (for HUD diagnostics).
     [[nodiscard]] std::size_t last_drawn_count() const noexcept {
         return drawn_last_frame_;
