@@ -185,6 +185,8 @@ SoundBank::SoundBank() {
                               /*smoothing=*/0.80f, /*amplitude=*/0.70f);
     step_sound_ = load_burst(/*seconds=*/0.11f, /*decay=*/28.0f,
                              /*smoothing=*/0.35f, /*amplitude=*/0.50f);
+    land_sound_ = load_burst(/*seconds=*/0.16f, /*decay=*/16.0f,
+                             /*smoothing=*/0.18f, /*amplitude=*/0.9f);
     chirp_sound_ = load_from_wave(make_chirp_wave());
     // Wind: deep muffled rumble with slow gusts. Water: brighter noise
     // with a gentle lapping swell (~0.45 Hz).
@@ -202,6 +204,7 @@ SoundBank::~SoundBank() {
         UnloadSound(place_sound_);
         UnloadSound(step_sound_);
         UnloadSound(chirp_sound_);
+        UnloadSound(land_sound_);
         UnloadSound(wind_sound_);
         UnloadSound(water_sound_);
     }
@@ -233,6 +236,11 @@ void SoundBank::play_step() {
 
 void SoundBank::play_chirp() {
     play(chirp_sound_, 0.5f);
+}
+
+void SoundBank::play_land(float strength01) {
+    play(land_sound_,
+         0.35f + 0.55f * std::clamp(strength01, 0.0f, 1.0f));
 }
 
 void SoundBank::set_wind_volume(float volume) {

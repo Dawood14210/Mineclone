@@ -34,6 +34,7 @@ public:
     void play_place();  // block placed (short thock)
     void play_step();   // footstep while walking on the ground
     void play_chirp();  // birdsong chirp (ambient director trigger)
+    void play_land(float strength01);  // landing thud, scaled by impact
 
     // Ambient loop beds: set the target volume (starts the loop when
     // audible); call update_ambient() once per frame to restart any
@@ -51,6 +52,7 @@ private:
     Sound place_sound_{};
     Sound step_sound_{};
     Sound chirp_sound_{};
+    Sound land_sound_{};
     Sound wind_sound_{};
     Sound water_sound_{};
     float wind_volume_ = 0.0f;

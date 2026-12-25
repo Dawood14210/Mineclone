@@ -27,7 +27,8 @@ blue) and a breath meter — 10 bubbles over the hotbar drain while your eyes ar
 holding your breath past empty costs health (hearts appear when hurt), and drowning
 respawns you on the surface above where you went down. A procedural soundscape fills the air: wind that rises with
 altitude and speed, water lapping when you wade or dive, and random birdsong by day
-(all muffled underwater).
+(all muffled underwater). Sprinting widens the view a touch, and hard landings dip the
+camera, kick up dust, and thud — falls past ~3 blocks hurt, so watch the drop.
 Chunks (16 × 128 × 16) generate and mesh on worker threads around you, upload on the main thread,
 and unload out of radius so memory stays bounded. The player is a 0.6 × 1.8 × 0.6 box with gravity,
 jumping, and sprinting, collided against the voxel grid at a fixed 60 Hz physics step — including

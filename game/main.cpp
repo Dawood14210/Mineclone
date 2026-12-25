@@ -746,7 +746,10 @@ int main() {
         }
         session->player.set_flying(false);
         session->player.respawn_at(Vec3{pos.x, feet_y, pos.z});
-        feedback_text = "You drowned - back on dry land.";
+        feedback_text =
+            session->player.death_cause() == Player::DeathCause::Fall
+                ? "You took a nasty fall - back on your feet."
+                : "You drowned - back on dry land.";
     };
 
     // Ambient soundscape (P2 extra): wind rises with altitude/speed,
@@ -874,6 +877,28 @@ int main() {
                 } else {
                     render_alpha = physics_accumulator / Player::kFixedStep;
                 }
+                // Landing effects (before any respawn moves the player):
+                // dust puff in the ground block's colours + a thud scaled
+                // by impact speed.
+                if (const float impact =
+                        session->player.consume_landing_impact();
+                    impact >= 5.0f) {
+                    const float strength =
+                        std::clamp((impact - 5.0f) / 25.0f, 0.0f, 1.0f);
+                    const Vec3 feet = session->player.position();
+                    const int gx = static_cast<int>(std::floor(feet.x));
+                    const int gz = static_cast<int>(std::floor(feet.z));
+                    const int gy =
+                        static_cast<int>(std::floor(feet.y - 0.05f));
+                    BlockType ground = session->streamer.world().block_at_world(
+                        gx, gy, gz);
+                    if (ground == BlockType::Air) {
+                        ground = BlockType::Dirt;
+                    }
+                    session->particles.spawn_landing_dust(
+                        Vec3{feet.x, feet.y + 0.12f, feet.z}, ground, strength);
+                    sfx.play_land(strength);
+                }
                 if (session->player.dead()) {
                     respawn_player();
                 }
@@ -981,7 +1006,7 @@ int main() {
         const bool submerged = session->player.eye_submerged();
         const Frustum frustum = Frustum::from_camera(
             pose.eye, pose.forward, pose.right, pose.up,
-            session->player.fov_degrees(), aspect, /*near_plane=*/0.1f,
+            session->player.render_fov_degrees(), aspect, /*near_plane=*/0.1f,
             /*far_plane=*/submerged ? 16.0f : 220.0f);
 
         session->renderer.set_tint(
@@ -989,7 +1014,8 @@ int main() {
         const SkyColor sky = session->day_cycle.sky_color();
         window.begin_frame(submerged ? to_raylib_color(underwater_sky(sky))
                                      : to_raylib_color(sky));
-        BeginMode3D(to_raylib_camera(pose, session->player.fov_degrees()));
+        BeginMode3D(
+            to_raylib_camera(pose, session->player.render_fov_degrees()));
         session->renderer.draw(frustum, pose.eye, pose.forward);
         if (current_target && current_target->hit) {
             DrawCubeWires(Vector3{static_cast<float>(current_target->block_x) + 0.5f,
