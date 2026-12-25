@@ -34,6 +34,7 @@ view — bobbing as you walk and chopping on every break and place. Breaking is 
 down and cracks spider across the block (with a tick per stage) until it gives — leaves
 and glass break nearly instantly, stone takes a moment, and holding tunnels onward
 through soft rows block by block.
+Weather rolls in on its own: clear spells give way to rain that eases in and out (40–110 s after opening a world, then 35–90 s of rain and 60–180 s of clear), greying and dimming the sky, with falling streaks and a hiss bed — muffled under roofs, and the drops only show against open sky.
 Chunks (16 × 128 × 16) generate and mesh on worker threads around you, upload on the main thread,
 and unload out of radius so memory stays bounded. The player is a 0.6 × 1.8 × 0.6 box with gravity,
 jumping, and sprinting, collided against the voxel grid at a fixed 60 Hz physics step — including
