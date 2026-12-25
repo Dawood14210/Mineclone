@@ -50,6 +50,11 @@ public:
     void spawn_block_break(engine::Vec3 centre, BlockType type);
     // Smaller pop for a placed block at `centre`.
     void spawn_block_place(engine::Vec3 centre, BlockType type);
+    // Flat dust puff for a landing at `centre` (feet); `strength01`
+    // scales count/speed (0 = gentle step-off, 1 = terminal-velocity
+    // arrival). Coloured by the ground block type.
+    void spawn_landing_dust(engine::Vec3 centre, BlockType ground_type,
+                            float strength01);
 
     // Integrates gravity for `dt` seconds and removes expired particles.
     void update(float dt) noexcept;
@@ -63,7 +68,8 @@ public:
 
 private:
     void spawn_burst(engine::Vec3 centre, BlockType type, int count,
-                     float speed, float life_lo, float life_hi);
+                     float speed, float life_lo, float life_hi, float up_lo,
+                     float up_hi);
 
     [[nodiscard]] float next_float() noexcept;  // [0, 1)
     [[nodiscard]] float uniform(float lo, float hi) noexcept {

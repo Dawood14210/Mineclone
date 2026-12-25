@@ -66,7 +66,8 @@ float ParticleSystem::next_float() noexcept {
 }
 
 void ParticleSystem::spawn_burst(engine::Vec3 centre, BlockType type, int count,
-                                 float speed, float life_lo, float life_hi) {
+                                 float speed, float life_lo, float life_hi,
+                                 float up_lo, float up_hi) {
     const BaseColor base = base_color(type);
     const float spread = speed * 0.7f;
     for (int i = 0; i < count; ++i) {
@@ -78,7 +79,7 @@ void ParticleSystem::spawn_burst(engine::Vec3 centre, BlockType type, int count,
                                                   uniform(-0.4f, 0.4f),
                                                   uniform(-0.4f, 0.4f)};
         particle.velocity = engine::Vec3{uniform(-spread, spread),
-                                         uniform(0.4f, 1.0f) * speed,
+                                         uniform(up_lo, up_hi) * speed,
                                          uniform(-spread, spread)};
         particle.max_life = uniform(life_lo, life_hi);
         particle.life = particle.max_life;
@@ -98,12 +99,25 @@ void ParticleSystem::spawn_burst(engine::Vec3 centre, BlockType type, int count,
 
 void ParticleSystem::spawn_block_break(engine::Vec3 centre, BlockType type) {
     spawn_burst(centre, type, kBreakParticleCount, /*speed=*/3.2f,
-                /*life_lo=*/0.35f, /*life_hi=*/0.65f);
+                /*life_lo=*/0.35f, /*life_hi=*/0.65f, /*up_lo=*/0.4f,
+                /*up_hi=*/1.0f);
 }
 
 void ParticleSystem::spawn_block_place(engine::Vec3 centre, BlockType type) {
     spawn_burst(centre, type, kPlaceParticleCount, /*speed=*/1.6f,
-                /*life_lo=*/0.25f, /*life_hi=*/0.45f);
+                /*life_lo=*/0.25f, /*life_hi=*/0.45f, /*up_lo=*/0.4f,
+                /*up_hi=*/1.0f);
+}
+
+void ParticleSystem::spawn_landing_dust(engine::Vec3 centre,
+                                        BlockType ground_type,
+                                        float strength01) {
+    const float strength = std::clamp(strength01, 0.0f, 1.0f);
+    const int count = 6 + static_cast<int>(strength * 18.0f + 0.5f);
+    // Mostly horizontal puff: tiny upward bias, wide spread.
+    spawn_burst(centre, ground_type, count, /*speed=*/1.4f + strength * 2.2f,
+                /*life_lo=*/0.3f, /*life_hi=*/0.6f, /*up_lo=*/0.02f,
+                /*up_hi=*/0.35f);
 }
 
 void ParticleSystem::update(float dt) noexcept {

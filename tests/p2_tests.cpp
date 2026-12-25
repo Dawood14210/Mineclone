@@ -837,7 +837,7 @@ TEST_CASE("Breath drains underwater, refills in air, drowning kills (P2)") {
 
 TEST_CASE("Breath stays full in air; damage() clamps (P2)") {
     World world = make_flight_world();
-    Player player(Vec3{8.5f, 15.0f, 8.5f});  // airborne, eye in air
+    Player player(Vec3{8.5f, 10.0f, 8.5f});  // standing on the floor, eye in air
     run_steps(player, world, PlayerInput{}, 120);
     CHECK_FALSE(player.eye_submerged());
     CHECK(is_near(player.air_fraction(), 1.0f));
@@ -956,4 +956,83 @@ TEST_CASE("Ambient director is deterministic per seed (P2 ambient)") {
     }
     CHECK(la.wind_volume == lb.wind_volume);
     CHECK(la.water_volume == lb.water_volume);
+}
+
+TEST_CASE("Sprint kicks the render FOV and releases (P2 feel)") {
+    World world = make_flight_world();
+    Player player(Vec3{8.5f, 35.0f, 8.5f}, 90.0f);  // flying, facing +X
+    player.set_flying(true);
+    CHECK(is_near(player.render_fov_degrees(), 75.0f));
+
+    PlayerInput sprint{};
+    sprint.forward = true;
+    sprint.sprint = true;
+    run_steps(player, world, sprint, 90);  // 1.5 s at fly-sprint speed
+    CHECK(player.render_fov_degrees() > 82.0f);  // base 75 + ~8 kick
+
+    run_steps(player, world, PlayerInput{}, 180);  // released: eases back
+    CHECK(player.render_fov_degrees() < 76.0f);
+}
+
+TEST_CASE("Landing registers impact, hurts on big falls, can kill (P2 feel)") {
+    World world = make_flight_world();
+
+    // ~1-block drop: registers, but below the safe-landing speed.
+    Player small(Vec3{8.5f, 11.0f, 8.5f});
+    run_steps(small, world, PlayerInput{}, 120);
+    REQUIRE(small.on_ground());
+    const float small_impact = small.consume_landing_impact();
+    CHECK(small_impact > 5.0f);
+    CHECK(small_impact < 12.0f);
+    CHECK(small.consume_landing_impact() == 0.0f);  // consumed
+    CHECK(is_near(small.health(), Player::kMaxHealth));
+
+    // Terminal-velocity fall: lands at 50 blocks/s, takes 18 hp, survives.
+    Player big(Vec3{8.5f, 60.0f, 8.5f});
+    run_steps(big, world, PlayerInput{}, 600);
+    REQUIRE(big.on_ground());
+    const float impact = big.consume_landing_impact();
+    CHECK(is_near(impact, 50.0f, 2.0f));
+    CHECK(big.health() > 0.0f);
+    CHECK(big.health() < 5.0f);
+    CHECK(big.death_cause() == Player::DeathCause::None);
+
+    // A second such fall is lethal, and the cause records the fall.
+    big.set_position(Vec3{8.5f, 60.0f, 8.5f});
+    run_steps(big, world, PlayerInput{}, 600);
+    REQUIRE(big.dead());
+    CHECK(big.death_cause() == Player::DeathCause::Fall);
+}
+
+TEST_CASE("Landing dip kicks the render pose then settles (P2 feel)") {
+    World world = make_flight_world();
+    Player player(Vec3{8.5f, 16.0f, 8.5f});  // ~6-block fall, impact ~19
+    int guard = 0;
+    while (!player.on_ground() && guard++ < 600) {
+        run_steps(player, world, PlayerInput{}, 1);
+    }
+    REQUIRE(player.on_ground());
+    // Dip active right after touchdown: rendered eye below the true eye.
+    CHECK(player.render_pose(1.0f).eye.y < player.eye_position().y - 0.01f);
+
+    run_steps(player, world, PlayerInput{}, 180);  // 3 s: spring settles
+    CHECK(is_near(player.render_pose(1.0f).eye.y, player.eye_position().y,
+                  0.02f));
+}
+
+TEST_CASE("Landing dust spawns a flat puff scaled by strength (P2 feel)") {
+    ParticleSystem system(3);
+    system.spawn_landing_dust(Vec3{}, BlockType::Dirt, 1.0f);
+    CHECK(system.alive_count() == 24u);  // 6 + 18 at full strength
+    for (const Particle& particle : system.particles()) {
+        // Flat puff: modest upward bias vs. the wide horizontal spread.
+        CHECK(particle.velocity.y >
+              0.0f);  // up_lo 0.02 * speed is still positive
+        CHECK(particle.velocity.y <= 0.35f * 3.6f + 0.01f);
+        CHECK(particle.r > particle.g);  // dirt palette stays brown
+    }
+
+    ParticleSystem gentle(3);
+    gentle.spawn_landing_dust(Vec3{}, BlockType::Dirt, 0.0f);
+    CHECK(gentle.alive_count() == 6u);
 }

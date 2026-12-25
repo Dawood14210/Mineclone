@@ -36,6 +36,12 @@
 // refills air three times faster than it drains. Applies in flight too
 // — flying underwater still holds your breath. respawn_at() restores
 // health/air at a new position; the caller picks a sensible spot.
+//
+// Game-feel extras (P2): sprinting eases the render FOV out by
+// kSprintFovKickDegrees (render_fov_degrees), and hard landings kick a
+// decaying camera-dip spring (applied inside render_pose), register a
+// consumable impact for dust/sound effects, and hurt past
+// kSafeLandingSpeed. Deaths record a DeathCause for messaging.
 
 #include "free_camera.hpp"
 #include "vec3.hpp"
@@ -73,6 +79,11 @@ public:
     static constexpr float kAirRefillRate = 3.0f;      // x drain rate
     static constexpr float kMaxHealth = 20.0f;
     static constexpr float kDrownDamagePerSecond = 2.0f;
+    static constexpr float kSprintFovKickDegrees = 8.0f;
+    static constexpr float kSafeLandingSpeed = 14.0f;  // ~3-block fall
+    static constexpr float kFallDamageScale = 0.5f;    // hp per speed over
+    static constexpr float kDipStiffness = 140.0f;
+    static constexpr float kDipDamping = 16.0f;
     static constexpr float kGravity = 30.0f;    // blocks per second squared
     static constexpr float kJumpVelocity = 10.0f;  // ~1.67 block jump height
     static constexpr float kTerminalVelocity = 50.0f;
@@ -113,6 +124,15 @@ public:
     [[nodiscard]] float air_seconds() const noexcept { return air_seconds_; }
     [[nodiscard]] float health() const noexcept { return health_; }
     [[nodiscard]] bool dead() const noexcept { return health_ <= 0.0f; }
+
+    enum class DeathCause { None, Drowning, Fall };
+    [[nodiscard]] DeathCause death_cause() const noexcept { return death_cause_; }
+
+    // Settings FOV plus the eased sprint kick (what the camera should use).
+    [[nodiscard]] float render_fov_degrees() const noexcept;
+    // Returns the hardest landing impact since the last call (blocks/s,
+    // 0 when none) and clears it — for dust bursts/sounds in the app.
+    float consume_landing_impact() noexcept;
     void damage(float amount) noexcept;
     // Teleports with full health/air (post-drowning respawn).
     void respawn_at(engine::Vec3 feet_position) noexcept;
@@ -162,6 +182,9 @@ public:
     // Breath drain/refill + drowning damage for one step (eye check).
     void update_breathing(float dt, const World& world);
 
+    // Landing registration: pending impact, dip impulse, fall damage.
+    void register_landing(float impact_speed) noexcept;
+
     // Advances one fixed physics step (expected: dt == kFixedStep).
     void step(float dt, const PlayerInput& input, const World& world);
 
@@ -180,6 +203,11 @@ private:
     float air_seconds_ = kMaxAirSeconds;
     float health_ = kMaxHealth;
     float drown_accum_ = 0.0f;
+    DeathCause death_cause_ = DeathCause::None;
+    float fov_kick_ = 0.0f;       // eased sprint FOV bonus (degrees)
+    float dip_ = 0.0f;            // camera-dip spring offset (<= ~0)
+    float dip_velocity_ = 0.0f;
+    float landing_impact_ = 0.0f;  // pending consume_landing_impact()
 };
 
 }  // namespace cubestead::game
