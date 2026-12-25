@@ -81,6 +81,7 @@ add_library(cubestead_game STATIC
     game/transparent_sort.cpp
     game/clouds.cpp
     game/particles.cpp
+    game/ambient.cpp
     game/hotbar.cpp
     game/atlas.cpp
     game/chunk_mesher.cpp

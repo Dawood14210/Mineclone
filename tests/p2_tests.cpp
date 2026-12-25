@@ -11,6 +11,7 @@
 #include "chunk.hpp"
 #include "chunk_mesher.hpp"
 #include "clouds.hpp"
+#include "ambient.hpp"
 #include "particles.hpp"
 #include "chunk_snapshot.hpp"
 #include "day_cycle.hpp"
@@ -847,4 +848,112 @@ TEST_CASE("Breath stays full in air; damage() clamps (P2)") {
     CHECK(is_near(player.health(), Player::kMaxHealth - 3.0f));
     player.damage(1000.0f);
     CHECK(player.dead());
+}
+
+TEST_CASE("Ambient wind/water levels approach their targets (P2 ambient)") {
+    AmbientDirector director(1);
+    AmbientState day{};
+    day.daylight = 1.0f;
+    day.wind_base = 1.0f;
+    AmbientLevels levels;
+    for (int i = 0; i < 200; ++i) {  // 20 s
+        levels = director.update(0.1f, day);
+    }
+    // Full exposure by day: target 0.85, approached asymptotically.
+    CHECK(levels.wind_volume > 0.75f);
+    CHECK(levels.wind_volume <= 0.85f);
+    CHECK(levels.water_volume == 0.0f);  // no water nearby
+
+    AmbientDirector night(1);
+    AmbientState dark{};
+    dark.daylight = 0.0f;
+    dark.wind_base = 1.0f;
+    for (int i = 0; i < 200; ++i) {
+        levels = night.update(0.1f, dark);
+    }
+    // Night wind target is 45% of the day factor: 0.85 * 0.45 = 0.38.
+    CHECK(levels.wind_volume > 0.3f);
+    CHECK(levels.wind_volume < 0.45f);
+
+    AmbientDirector shore(1);
+    AmbientState wet{};
+    wet.near_water = true;
+    for (int i = 0; i < 100; ++i) {  // 10 s
+        levels = shore.update(0.1f, wet);
+    }
+    CHECK(levels.water_volume > 0.25f);  // target 0.32
+    for (int i = 0; i < 200; ++i) {      // leaving the water fades it out
+        wet.near_water = false;
+        levels = shore.update(0.1f, wet);
+    }
+    CHECK(levels.water_volume < 0.01f);
+}
+
+TEST_CASE("Ambient submersion muffles; birdsong is gated (P2 ambient)") {
+    AmbientState dry{};
+    dry.daylight = 1.0f;
+    dry.wind_base = 1.0f;
+    dry.near_water = true;
+    AmbientState wet = dry;
+    wet.submerged = true;
+
+    AmbientDirector dry_director(5);
+    AmbientDirector wet_director(5);
+    AmbientLevels dry_levels;
+    AmbientLevels wet_levels;
+    for (int i = 0; i < 200; ++i) {
+        dry_levels = dry_director.update(0.1f, dry);
+        wet_levels = wet_director.update(0.1f, wet);
+    }
+    CHECK(wet_levels.wind_volume < dry_levels.wind_volume * 0.5f);
+    CHECK(wet_levels.water_volume < dry_levels.water_volume);
+
+    // Birdsong fires in daylight on dry land (cooldowns are 4..14 s).
+    AmbientDirector singer(5);
+    int chirps = 0;
+    for (int i = 0; i < 1300; ++i) {  // 130 s
+        if (singer.update(0.1f, dry).chirp_now) {
+            ++chirps;
+        }
+    }
+    CHECK(chirps >= 3);
+
+    // ...never at night, and never with eyes underwater.
+    AmbientDirector quiet_night(5);
+    AmbientState dark = dry;
+    dark.daylight = 0.0f;
+    int night_chirps = 0;
+    for (int i = 0; i < 600; ++i) {
+        if (quiet_night.update(0.1f, dark).chirp_now) {
+            ++night_chirps;
+        }
+    }
+    CHECK(night_chirps == 0);
+
+    AmbientDirector quiet_wet(5);
+    int wet_chirps = 0;
+    for (int i = 0; i < 600; ++i) {
+        if (quiet_wet.update(0.1f, wet).chirp_now) {
+            ++wet_chirps;
+        }
+    }
+    CHECK(wet_chirps == 0);
+}
+
+TEST_CASE("Ambient director is deterministic per seed (P2 ambient)") {
+    AmbientState state{};
+    state.daylight = 0.8f;
+    state.wind_base = 0.6f;
+    state.near_water = true;
+    AmbientDirector a(99);
+    AmbientDirector b(99);
+    AmbientLevels la;
+    AmbientLevels lb;
+    for (int i = 0; i < 300; ++i) {
+        la = a.update(0.1f, state);
+        lb = b.update(0.1f, state);
+        CHECK(la.chirp_now == lb.chirp_now);
+    }
+    CHECK(la.wind_volume == lb.wind_volume);
+    CHECK(la.water_volume == lb.water_volume);
 }
