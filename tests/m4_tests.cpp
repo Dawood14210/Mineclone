@@ -302,7 +302,7 @@ TEST_CASE("Hotbar selection wraps and clamps") {
     }
 
     hotbar.select(8);
-    CHECK(hotbar.selected_block() == BlockType::Water);
+    CHECK(hotbar.selected_block() == BlockType::Glowstone);
     hotbar.select(9);  // out of range: ignored
     CHECK(hotbar.selected_index() == 8u);
 
@@ -315,6 +315,35 @@ TEST_CASE("Hotbar selection wraps and clamps") {
     hotbar.select(0);
     hotbar.select_relative(-10);
     CHECK(hotbar.selected_index() == 8u);
+}
+
+TEST_CASE("Hotbar slots can be reassigned by the inventory (P2)") {
+    Hotbar hotbar;
+    CHECK(hotbar.block_at(0) == BlockType::Grass);
+
+    hotbar.set_slot(0, BlockType::Stone);
+    CHECK(hotbar.block_at(0) == BlockType::Stone);
+    CHECK(hotbar.selected_block() == BlockType::Stone);  // slot 0 selected
+
+    // Duplicates are allowed (creative-style picking).
+    hotbar.set_slot(1, BlockType::Stone);
+    CHECK(hotbar.block_at(1) == BlockType::Stone);
+
+    // Air and out-of-range assignments are ignored.
+    hotbar.set_slot(0, BlockType::Air);
+    CHECK(hotbar.block_at(0) == BlockType::Stone);
+    hotbar.set_slot(9, BlockType::Glass);
+    hotbar.set_slot(100, BlockType::Glass);
+    CHECK(hotbar.block_at(8) == BlockType::Glowstone);
+
+    // Bulk restore validates per slot: the Air entry keeps the old block.
+    std::array<BlockType, kHotbarSlotCount> restored = default_hotbar_slots();
+    restored[2] = BlockType::Air;
+    restored[3] = BlockType::Glass;
+    hotbar.set_slots(restored);
+    CHECK(hotbar.block_at(2) == BlockType::Stone);  // unchanged (was Stone)
+    CHECK(hotbar.block_at(3) == BlockType::Glass);
+    CHECK(hotbar.slots() == hotbar.slots());  // accessor sanity
 }
 
 TEST_CASE("Streamer remeshes edited chunks without losing the edit") {

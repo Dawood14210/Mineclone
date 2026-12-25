@@ -42,9 +42,12 @@ SaveData make_sample_save() {
     data.yaw_degrees = 33.5f;
     data.pitch_degrees = -12.25f;
     data.hotbar_index = 5u;
+    data.hotbar_slots[0] = BlockType::Glass;   // inventory rearrangement
+    data.hotbar_slots[4] = BlockType::Stone;
     data.settings.render_radius = 6;
     data.settings.mouse_sensitivity = 0.25f;
     data.settings.fov_degrees = 90.0f;
+    data.day_phase = 0.62f;
 
     Chunk first(ChunkCoord{-2, 3});
     first.set(15, 127, 15, BlockType::Glass);
@@ -96,9 +99,13 @@ TEST_CASE("Save file round-trips seed, player, settings and edited chunks") {
     CHECK(is_near(loaded->yaw_degrees, 33.5f));
     CHECK(is_near(loaded->pitch_degrees, -12.25f));
     CHECK(loaded->hotbar_index == 5u);
+    CHECK(loaded->hotbar_slots == written.hotbar_slots);
+    CHECK(loaded->hotbar_slots[0] == BlockType::Glass);
+    CHECK(loaded->hotbar_slots[4] == BlockType::Stone);
     CHECK(loaded->settings.render_radius == 6);
     CHECK(is_near(loaded->settings.mouse_sensitivity, 0.25f));
     CHECK(is_near(loaded->settings.fov_degrees, 90.0f));
+    CHECK(is_near(loaded->day_phase, 0.62f));
 
     REQUIRE(loaded->edited_chunks.size() == 2u);
     const auto first = loaded->edited_chunks.find(ChunkCoord{-2, 3});
@@ -144,6 +151,44 @@ TEST_CASE("Corrupt or truncated save files are rejected") {
     std::filesystem::resize_file(path, full_size / 2, ec);
     REQUIRE(!ec);
     CHECK_FALSE(load_game(path).has_value());
+
+    std::filesystem::remove(path, ec);
+}
+
+TEST_CASE("Version 1 saves load with default hotbar slots") {
+    const std::filesystem::path path = temp_save_path();
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+
+    // Hand-written v1 payload: magic, version 1, and NO slot array.
+    {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        const auto put = [&out](const auto& value) {
+            out.write(reinterpret_cast<const char*>(&value), sizeof(value));
+        };
+        const char magic[4] = {'C', 'U', 'B', 'E'};
+        out.write(magic, sizeof(magic));
+        put(std::uint32_t{1u});            // version 1
+        put(std::uint32_t{6u});            // name length
+        out.write("Legacy", 6);
+        put(std::int32_t{7});              // seed
+        put(-1.5f); put(70.0f); put(2.5f); put(45.0f); put(-10.0f);  // x y z yaw pitch
+        put(std::uint32_t{3u});            // hotbar index
+        put(std::int32_t{4});              // render radius
+        put(0.15f);                        // sensitivity
+        put(75.0f);                        // fov
+        put(std::uint32_t{0u});            // edited chunk count
+    }
+
+    const std::optional<SaveData> loaded = load_game(path);
+    REQUIRE(loaded.has_value());
+    CHECK(loaded->world_name == "Legacy");
+    CHECK(loaded->seed == 7);
+    CHECK(loaded->hotbar_index == 3u);
+    CHECK(is_near(loaded->player_position.x, -1.5f));
+    CHECK(is_near(loaded->yaw_degrees, 45.0f));
+    CHECK(loaded->hotbar_slots == default_hotbar_slots());
+    CHECK(is_near(loaded->day_phase, DayCycle::kStartPhase));  // v1 default
 
     std::filesystem::remove(path, ec);
 }

@@ -6,7 +6,8 @@
 // chunks unload, and only frustum-visible chunks draw). The player
 // (0.6 x 1.8 x 0.6 box) walks, sprints, and jumps with gravity and AABB
 // collision against the voxel grid — including across chunk borders —
-// integrated at a fixed 60 Hz step independent of render framerate.
+// integrated at a fixed 60 Hz step independent of render framerate; the
+// rendered camera pose is interpolated between steps (see Player::render_pose).
 // Terrain is a FastNoiseLite heightmap textured with the runtime
 // placeholder atlas (real art in P1).
 //
@@ -30,11 +31,18 @@
 // Left Click break / Right Click place (within 6 blocks; the targeted
 // block is wireframe-highlighted and the crosshair marks screen centre),
 // 1-9 or mouse wheel picks the block to place from the 9-slot hotbar,
-// Esc pauses, Esc on the title menu (or the window close button) quits.
+// E opens the inventory to assign any block to the selected slot,
+// F toggles creative flight (Space up / Left Ctrl down while flying,
+// Shift boosts). In water you sink slowly; hold Space to swim up.
+// A day/night cycle (8 minutes) turns the sky and light tint; the
+// phase is saved with the world and shown as a clock on the HUD.
+// Esc pauses, Esc on the title menu (or the window
+// close button) quits.
 // (The M0-M2 free-fly camera is retired for now; creative flight is a
 // P2 feature.)
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cmath>
 #include <cstdint>
@@ -50,6 +58,7 @@
 
 #include "block.hpp"
 #include "chunk.hpp"
+#include "day_cycle.hpp"
 #include "chunk_streamer.hpp"
 #include "editing.hpp"
 #include "fps_counter.hpp"
@@ -67,6 +76,8 @@ namespace {
 
 using cubestead::engine::FpsCounter;
 using cubestead::engine::Frustum;
+using cubestead::engine::DayCycle;
+using cubestead::engine::SkyColor;
 using cubestead::engine::RaycastHit;
 using cubestead::engine::Vec3;
 using cubestead::engine::Window;
@@ -76,6 +87,8 @@ using cubestead::game::ChunkCoord;
 using cubestead::game::ChunkStreamer;
 using cubestead::game::GameSettings;
 using cubestead::game::Hotbar;
+using cubestead::game::BlockType;
+using cubestead::game::default_hotbar_slots;
 using cubestead::game::Player;
 using cubestead::game::PlayerInput;
 using cubestead::game::SaveData;
@@ -94,8 +107,8 @@ using cubestead::game::save_game;
 
 constexpr float kMaxDeltaSeconds = 0.1f;  // ignore huge hitches (e.g. dragging)
 constexpr int kMaxPhysicsStepsPerFrame = 5;  // drop backlog instead of spiralling
-// A sky-blue clear colour and off-white HUD text, as literal RGBA.
-constexpr Color kSkyColor{102, 191, 255, 255};
+// Off-white HUD text, as literal RGBA. (The sky colour itself comes
+// from the day/night cycle each frame.)
 constexpr Color kTextColor{245, 245, 245, 255};
 constexpr Color kDimTextColor{170, 175, 185, 255};
 // Single save slot in the working directory.
@@ -106,18 +119,25 @@ enum class TextField { None, WorldName, Seed };
 enum class TitleAction { None, Play, Continue, Quit };
 enum class PauseAction { None, Resume, Save, SaveAndTitle };
 
-// Converts our platform-independent player look to raylib's Camera3D.
+// Converts an interpolated render pose to raylib's Camera3D.
 // target = eye + forward (raylib cameras look at their target).
-[[nodiscard]] Camera3D to_raylib_camera(const Player& player) {
+[[nodiscard]] Camera3D to_raylib_camera(const Player::RenderPose& pose,
+                                       float fov_degrees) {
     Camera3D result{};
-    const Vec3 eye = player.eye_position();
-    const Vec3 fwd = player.forward();
-    result.position = Vector3{eye.x, eye.y, eye.z};
-    result.target = Vector3{eye.x + fwd.x, eye.y + fwd.y, eye.z + fwd.z};
+    result.position = Vector3{pose.eye.x, pose.eye.y, pose.eye.z};
+    result.target = Vector3{pose.eye.x + pose.forward.x,
+                            pose.eye.y + pose.forward.y,
+                            pose.eye.z + pose.forward.z};
     result.up = Vector3{0.0f, 1.0f, 0.0f};
-    result.fovy = player.fov_degrees();
+    result.fovy = fov_degrees;
     result.projection = CAMERA_PERSPECTIVE;
     return result;
+}
+
+[[nodiscard]] Color to_raylib_color(const SkyColor& color) noexcept {
+    return Color{static_cast<unsigned char>(std::lround(color.r * 255.0f)),
+                 static_cast<unsigned char>(std::lround(color.g * 255.0f)),
+                 static_cast<unsigned char>(std::lround(color.b * 255.0f)), 255};
 }
 
 [[nodiscard]] PlayerInput read_input() {
@@ -128,6 +148,8 @@ enum class PauseAction { None, Resume, Save, SaveAndTitle };
     input.right = IsKeyDown(KEY_D);
     input.jump = IsKeyDown(KEY_SPACE);
     input.sprint = IsKeyDown(KEY_LEFT_SHIFT);
+    input.up = IsKeyDown(KEY_SPACE);  // flight ascent (P2)
+    input.down = IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL);
     return input;
 }
 
@@ -203,6 +225,7 @@ struct Session {
     ChunkStreamer streamer;
     Player player;
     Hotbar hotbar;
+    DayCycle day_cycle;  // sun phase (P2), restored from the save
     int seed = 1337;
     std::string world_name = "My World";
     bool unsaved_edits = false;
@@ -216,6 +239,8 @@ Session::Session(int seed_value, const std::optional<SaveData>& load_data,
     if (load_data) {
         world_name = load_data->world_name;
         streamer.set_edited_chunks(load_data->edited_chunks);
+        hotbar.set_slots(load_data->hotbar_slots);
+        day_cycle.phase = load_data->day_phase;
         hotbar.select(load_data->hotbar_index);
     }
     player.set_fov_degrees(settings.fov_degrees);
@@ -511,6 +536,60 @@ void handle_field_input(TextField focused, std::string& name_text,
     return action;
 }
 
+// Inventory overlay (P2): a 3-column grid of every placeable block. Returns the
+// clicked block type, or std::nullopt when no tile was clicked this frame.
+[[nodiscard]] std::optional<BlockType> draw_inventory_ui(
+    int width, int height, std::size_t selected_slot) {
+    DrawRectangle(0, 0, width, height, Color{0, 0, 0, 130});
+
+    constexpr int kTileWidth = 132;
+    constexpr int kTileHeight = 60;
+    constexpr int kGap = 10;
+    constexpr int kPanelPadding = 28;
+    // Every placeable block: all non-air types in the enum (so new
+    // blocks like glowstone appear here automatically).
+    std::array<BlockType, static_cast<std::size_t>(BlockType::Count) - 1u>
+        blocks{};
+    std::size_t block_count = 0;
+    for (int i = 1; i < static_cast<int>(BlockType::Count); ++i) {
+        blocks[block_count++] = static_cast<BlockType>(i);
+    }
+    const int rows = (static_cast<int>(block_count) + 2) / 3;
+
+    const int grid_width = 3 * kTileWidth + 2 * kGap;
+    const int panel_width = grid_width + 2 * kPanelPadding;
+    const int panel_height =
+        24 + 30 + rows * kTileHeight + (rows - 1) * kGap + 16 + 22;
+    const int panel_x = (width - panel_width) / 2;
+    const int panel_y = (height - panel_height) / 2;
+    draw_panel(Rectangle{static_cast<float>(panel_x), static_cast<float>(panel_y),
+                         static_cast<float>(panel_width),
+                         static_cast<float>(panel_height)});
+
+    char heading[64];
+    std::snprintf(heading, sizeof(heading), "Inventory - block for slot %zu",
+                  selected_slot + 1);
+    DrawText(heading, panel_x + kPanelPadding, panel_y + 22, 24, kTextColor);
+
+    std::optional<BlockType> picked;
+    const int grid_y = panel_y + 24 + 30;
+    for (std::size_t i = 0; i < block_count; ++i) {
+        const int col = static_cast<int>(i % 3u);
+        const int row = static_cast<int>(i / 3u);
+        const Rectangle rect{
+            static_cast<float>(panel_x + kPanelPadding + col * (kTileWidth + kGap)),
+            static_cast<float>(grid_y + row * (kTileHeight + kGap)),
+            static_cast<float>(kTileWidth), static_cast<float>(kTileHeight)};
+        if (draw_button(block_name(blocks[i]), rect, 20)) {
+            picked = blocks[i];
+        }
+    }
+
+    DrawText("E / Esc to close", panel_x + kPanelPadding,
+             panel_y + panel_height - 24, 16, kDimTextColor);
+    return picked;
+}
+
 }  // namespace
 
 int main() {
@@ -546,6 +625,7 @@ int main() {
     float physics_accumulator = 0.0f;
     Vec3 last_feet{};           // for footstep distance tracking
     float step_distance = 0.0f;
+    bool inventory_open = false;  // E-key inventory overlay (P2)
     std::optional<RaycastHit> current_target;
     std::string feedback_text;
     bool quit = false;
@@ -570,6 +650,8 @@ int main() {
         data.pitch_degrees = session->player.pitch_degrees();
         data.hotbar_index =
             static_cast<unsigned int>(session->hotbar.selected_index());
+        data.hotbar_slots = session->hotbar.slots();
+        data.day_phase = session->day_cycle.phase;
         data.settings = settings;
         data.edited_chunks = session->streamer.edited_chunks();
         if (!save_game(kSavePath, data)) {
@@ -583,6 +665,8 @@ int main() {
     const auto enter_playing = [&]() {
         state = AppState::Playing;
         physics_accumulator = 0.0f;
+        session->player.snap_render_state();  // no swoop after menus
+        inventory_open = false;
         last_feet = session->player.position();
         step_distance = 0.0f;
         feedback_text.clear();
@@ -593,6 +677,10 @@ int main() {
         const float delta = std::min(GetFrameTime(), kMaxDeltaSeconds);
         fps.add_frame(delta);
         current_target.reset();
+        // Render-interpolation alpha (P2): 1.0 renders the latest physics
+        // state; the Playing branch refines it to the fraction of a step
+        // accumulated past the last executed step.
+        float render_alpha = 1.0f;
 
         if (state == AppState::Title) {
             // Slow panorama behind the menu; chunks keep streaming.
@@ -603,7 +691,14 @@ int main() {
                 quit = true;
             }
         } else if (state == AppState::Playing) {
-            if (IsKeyPressed(KEY_ESCAPE)) {
+            if (inventory_open) {
+                // Frozen behind the overlay (streaming continues below);
+                // E/Esc closes here, tile clicks in the HUD pass.
+                if (IsKeyPressed(KEY_E) || IsKeyPressed(KEY_ESCAPE)) {
+                    inventory_open = false;
+                    DisableCursor();
+                }
+            } else if (IsKeyPressed(KEY_ESCAPE)) {
                 state = AppState::Paused;
                 EnableCursor();
             } else {
@@ -625,7 +720,12 @@ int main() {
                 }
                 if (steps == kMaxPhysicsStepsPerFrame) {
                     physics_accumulator = 0.0f;
+                    render_alpha = 1.0f;  // backlog dropped: show latest
+                } else {
+                    render_alpha = physics_accumulator / Player::kFixedStep;
                 }
+
+                session->day_cycle.advance(delta);  // the sun marches on
 
                 // Footsteps: every ~2.2 blocks travelled while grounded.
                 const Vec3 feet_now = session->player.position();
@@ -678,11 +778,20 @@ int main() {
                         }
                         session->streamer.record_edit(edit.chunk);
                         session->unsaved_edits = true;
-                        for (const ChunkCoord coord :
-                             affected_chunks(edit.block_x, edit.block_z)) {
+                        for (const ChunkCoord coord : affected_chunks(
+                                 edit.block_x, edit.block_z,
+                                 block_change_affects_light(edit.previous,
+                                                            edit.current))) {
                             session->streamer.invalidate_chunk(coord);
                         }
                     }
+                }
+                if (IsKeyPressed(KEY_F)) {
+                    session->player.set_flying(!session->player.flying());
+                }
+                if (IsKeyPressed(KEY_E)) {
+                    inventory_open = true;
+                    EnableCursor();
                 }
             }
             service_streamer();
@@ -697,15 +806,18 @@ int main() {
 
         const float aspect = static_cast<float>(window.width()) /
                              static_cast<float>(window.height());
+        const Player::RenderPose pose =
+            session->player.render_pose(render_alpha);
         const Frustum frustum = Frustum::from_camera(
-            session->player.eye_position(), session->player.forward(),
-            session->player.right(), session->player.up(),
+            pose.eye, pose.forward, pose.right, pose.up,
             session->player.fov_degrees(), aspect, /*near_plane=*/0.1f,
             /*far_plane=*/220.0f);
 
-        window.begin_frame(kSkyColor);
-        BeginMode3D(to_raylib_camera(session->player));
-        session->renderer.draw(frustum, session->player.eye_position());
+        session->renderer.set_tint(
+            to_raylib_color(session->day_cycle.sun_tint()));
+        window.begin_frame(to_raylib_color(session->day_cycle.sky_color()));
+        BeginMode3D(to_raylib_camera(pose, session->player.fov_degrees()));
+        session->renderer.draw(frustum, pose.eye, pose.forward);
         if (current_target && current_target->hit) {
             DrawCubeWires(Vector3{static_cast<float>(current_target->block_x) + 0.5f,
                                   static_cast<float>(current_target->block_y) + 0.5f,
@@ -714,7 +826,7 @@ int main() {
         }
         EndMode3D();
 
-        if (state == AppState::Playing) {
+        if (state == AppState::Playing && !inventory_open) {
             const Vec3 pos = session->player.position();
             const Vec3 vel = session->player.velocity();
             const float speed =
@@ -731,11 +843,20 @@ int main() {
                           session->renderer.total_faces(),
                           session->streamer.inflight_count(),
                           session->streamer.edited_chunk_count());
+            const char* move_state =
+                session->player.flying()
+                    ? "flying"
+                    : (session->player.in_water()
+                           ? "swimming"
+                           : (session->player.on_ground() ? "grounded"
+                                                          : "airborne"));
             char player_text[192];
+            const int clock_minutes = session->day_cycle.minute_of_day();
             std::snprintf(player_text, sizeof(player_text),
-                          "Pos %.1f %.1f %.1f  %s  speed %.1f%s", pos.x, pos.y, pos.z,
-                          session->player.on_ground() ? "grounded" : "airborne",
-                          speed, session->unsaved_edits ? "  *unsaved" : "");
+                          "Pos %.1f %.1f %.1f  %s  speed %.1f  %02d:%02d%s",
+                          pos.x, pos.y, pos.z, move_state, speed,
+                          clock_minutes / 60, clock_minutes % 60,
+                          session->unsaved_edits ? "  *unsaved" : "");
             DrawText(fps.format().c_str(), 12, 12, 20, kTextColor);
             DrawText(stats_text, 12, 36, 16, kTextColor);
             DrawText(player_text, 12, 60, 16, kTextColor);
@@ -789,9 +910,19 @@ int main() {
                 }
             }
 
-            DrawText("Cubestead (M5) - WASD walk, Space jump, Shift sprint, "
-                     "LMB break, RMB place, 1-9/wheel block, Esc pause",
+            DrawText("Cubestead (M6) - WASD walk, Space jump, Shift sprint, "
+                     "LMB break, RMB place, 1-9/wheel block, E inventory, F fly, Esc pause",
                      12, window.height() - 28, 16, kTextColor);
+        } else if (state == AppState::Playing) {
+            // Inventory open (P2): pick a block for the selected slot.
+            if (const std::optional<BlockType> picked = draw_inventory_ui(
+                    window.width(), window.height(),
+                    session->hotbar.selected_index())) {
+                session->hotbar.set_slot(session->hotbar.selected_index(), *picked);
+                session->unsaved_edits = true;
+                inventory_open = false;
+                DisableCursor();
+            }
         } else if (state == AppState::Paused) {
             const PauseAction action = draw_pause_ui(
                 window.width(), window.height(), *session, settings, feedback_text);

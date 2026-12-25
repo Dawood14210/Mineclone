@@ -20,7 +20,11 @@
 // occlusion term from the blocks crowding each face corner. Faces whose
 // block is transparent (water, glass, fancy leaves) are emitted into
 // `transparent_submeshes` for the renderer's blended second pass; the
-// classic same-type culling rule keeps their counts bounded.
+// classic same-type culling rule keeps their counts bounded. Block light
+// (P2) is folded in the same way: both channels flood-fill over the
+// snapshot (see lighting.hpp) and the stronger one at each face's
+// neighbour cell scales the baked brightness via a curve that keeps
+// fully sky-lit surfaces unchanged.
 
 #include <cstddef>
 #include <cstdint>

@@ -15,7 +15,20 @@
 //
 // Position is the centre of the feet. Collision queries go through
 // World::block_at_world in world coordinates, so chunk borders are handled
-// exactly like anywhere else. Water is not solid yet (swimming is P2).
+// exactly like anywhere else.
+//
+// Render interpolation (P2): step() records the pre-step state, and
+// render_pose(alpha) blends between it and the current state so the
+// camera moves smoothly at any refresh rate instead of jumping at
+// 60 Hz physics ticks. Mouse rotation is applied before stepping, so
+// the look direction tracks input with no extra lag; only translation
+// (and, across a wrap, yaw via the shortest arc) is blended.
+//
+// Swimming (P2): when the box overlaps any water, gravity softens to a
+// slow sink, horizontal speed drops, and holding jump swims upward
+// (strong enough to climb out onto a 1-block shore). Creative flight
+// (set_flying) overrides water physics. in_water() reports the state
+// computed at the last step().
 
 #include "free_camera.hpp"
 #include "vec3.hpp"
@@ -31,6 +44,8 @@ struct PlayerInput {
     bool right = false;
     bool jump = false;
     bool sprint = false;
+    bool up = false;    // fly-mode ascent (ignored while walking)
+    bool down = false;  // fly-mode descent (ignored while walking)
 };
 
 class Player {
@@ -40,6 +55,13 @@ public:
     static constexpr float kEyeHeight = 1.62f;  // above the feet
     static constexpr float kWalkSpeed = 5.0f;   // blocks per second
     static constexpr float kSprintMultiplier = 1.8f;
+    static constexpr float kFlySpeed = 10.0f;          // creative flight
+    static constexpr float kFlySprintMultiplier = 2.0f;
+    static constexpr float kSwimSpeedFactor = 0.55f;   // horizontal drag
+    static constexpr float kSwimUpSpeed = 4.0f;        // jump-key ascent
+    static constexpr float kSwimSinkSpeed = 2.5f;      // max sinking speed
+    static constexpr float kSwimGravity = 12.0f;       // sinking accel
+    static constexpr float kSwimUpAccel = 40.0f;       // ascent accel
     static constexpr float kGravity = 30.0f;    // blocks per second squared
     static constexpr float kJumpVelocity = 10.0f;  // ~1.67 block jump height
     static constexpr float kTerminalVelocity = 50.0f;
@@ -61,6 +83,17 @@ public:
         look_.set_fov_degrees(fov_degrees);
     }
 
+    // Creative flight (P2): while on, gravity/jump are replaced by direct
+    // vertical velocity from PlayerInput::up/down (sprint boosts all axes).
+    // Collision still applies on every axis. Toggling zeroes velocity, so
+    // enabling flight hovers in place and disabling it starts a plain fall.
+    [[nodiscard]] bool flying() const noexcept { return flying_; }
+    void set_flying(bool flying) noexcept;
+
+    // True when the player box overlapped water at the last step()
+    // (always false while flying). Drives the HUD swim state.
+    [[nodiscard]] bool in_water() const noexcept { return in_water_; }
+
     void add_rotation(float delta_yaw_degrees, float delta_pitch_degrees) noexcept {
         look_.add_rotation(delta_yaw_degrees, delta_pitch_degrees);
     }
@@ -72,6 +105,23 @@ public:
     [[nodiscard]] engine::Vec3 eye_position() const noexcept {
         return engine::Vec3{position_.x, position_.y + kEyeHeight, position_.z};
     }
+
+    // Interpolated camera pose for rendering (P2): eye blended between
+    // the previous and current physics states by `alpha` (0 = state
+    // before the last step, 1 = current; clamped to [0, 1]), look
+    // vectors derived from the blended yaw/pitch.
+    struct RenderPose {
+        engine::Vec3 eye{};
+        engine::Vec3 forward{};
+        engine::Vec3 right{};
+        engine::Vec3 up{};
+    };
+    [[nodiscard]] RenderPose render_pose(float alpha) const noexcept;
+
+    // Collapses the interpolation bracket (previous := current) so the
+    // next render_pose cannot swoop across a teleport, respawn, or a
+    // pause/title gap where no physics ran.
+    void snap_render_state() noexcept;
 
     // World-space AABB of the player box.
     [[nodiscard]] engine::Vec3 bounds_min() const noexcept {
@@ -93,7 +143,13 @@ private:
     engine::Vec3 position_{};
     engine::Vec3 velocity_{};
     engine::FreeCamera look_;
+    // Interpolation bracket: state as of the start of the last step().
+    engine::Vec3 prev_position_{};
+    float prev_yaw_degrees_ = 0.0f;
+    float prev_pitch_degrees_ = 0.0f;
     bool on_ground_ = false;
+    bool flying_ = false;
+    bool in_water_ = false;
 };
 
 }  // namespace cubestead::game

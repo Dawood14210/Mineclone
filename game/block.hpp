@@ -21,7 +21,8 @@ enum class BlockType : std::uint8_t {
     Leaves,
     Planks,
     Glass,
-    Count,  // sentinel: number of block types (never stored in a chunk)
+    Glowstone,  // P2: light emitter (appended; older values unchanged)
+    Count,      // sentinel: number of block types (never stored in a chunk)
 };
 
 // The six faces of a block. North/South/East/West follow the usual voxel
@@ -33,6 +34,7 @@ struct BlockProps {
     bool opaque = false;  // fully hides neighbouring faces (face culling)
     bool solid = false;   // collides with the player (used from M3 onwards)
     const char* name = "air";
+    std::uint8_t light_emission = 0;  // block-light source strength 0..15
 };
 
 [[nodiscard]] constexpr BlockProps block_props(BlockType block) noexcept {
@@ -61,6 +63,9 @@ struct BlockProps {
         case BlockType::Glass:
             // Transparent for face culling, but solid for collision.
             return BlockProps{false, true, "glass"};
+        case BlockType::Glowstone:
+            // Opaque light source: full block-light emission (15).
+            return BlockProps{true, true, "glowstone", 15};
         case BlockType::Air:
         case BlockType::Count:
         default:
@@ -78,6 +83,29 @@ struct BlockProps {
 
 [[nodiscard]] constexpr const char* block_name(BlockType block) noexcept {
     return block_props(block).name;
+}
+
+// Light lost when propagation *enters* a cell of this type (see
+// lighting.cpp). Opaque cells are never entered; their cost is moot.
+[[nodiscard]] constexpr int block_light_cost(BlockType block) noexcept {
+    switch (block) {
+        case BlockType::Water:
+        case BlockType::Leaves:
+            return 2;
+        default:
+            return 1;
+    }
+}
+
+// Does swapping `before` -> `after` change how light flows here (so
+// neighbouring chunk meshes must remesh too)? True when opacity,
+// emission, or attenuation cost changes.
+[[nodiscard]] constexpr bool block_change_affects_light(
+    BlockType before, BlockType after) noexcept {
+    const BlockProps a = block_props(before);
+    const BlockProps b = block_props(after);
+    return a.opaque != b.opaque || a.light_emission != b.light_emission ||
+           block_light_cost(before) != block_light_cost(after);
 }
 
 }  // namespace cubestead::game

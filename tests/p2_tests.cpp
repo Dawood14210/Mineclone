@@ -1,0 +1,626 @@
+// P2 unit tests: creative flight, swimming, day cycle, and block light
+// (hover, vertical control, collision, sprint boost, glowstone flood
+// fill). Pure logic against hand-built Worlds, headless:
+//   ctest --test-dir build
+
+#include <doctest/doctest.h>
+
+#include <cmath>
+
+#include "block.hpp"
+#include "chunk.hpp"
+#include "chunk_mesher.hpp"
+#include "chunk_snapshot.hpp"
+#include "day_cycle.hpp"
+#include "editing.hpp"
+#include "lighting.hpp"
+#include "transparent_sort.hpp"
+#include "player.hpp"
+#include "vec3.hpp"
+#include "world.hpp"
+#include "worldgen.hpp"
+
+using namespace cubestead::engine;
+using namespace cubestead::game;
+
+namespace {
+
+bool is_near(float a, float b, float eps = 1e-3f) {
+    return std::fabs(a - b) <= eps;
+}
+
+constexpr int kFloorTop = 10;  // stone fills y in [0, kFloorTop)
+
+// Flat floor with top at kFloorTop (x in [-16, 64), z in [0, 16)), plus a
+// wall plane at x = 20 rising from the floor to y = 30.
+World make_flight_world() {
+    World world{WorldGenerator{WorldGenParams{}}};
+    for (int cx : {-1, 0, 1, 2}) {
+        Chunk chunk(ChunkCoord{cx, 0});
+        chunk.fill(BlockType::Stone);
+        for (int y = kFloorTop; y < kChunkHeight; ++y) {
+            for (int z = 0; z < kChunkDepth; ++z) {
+                for (int x = 0; x < kChunkWidth; ++x) {
+                    chunk.set(x, y, z, BlockType::Air);
+                }
+            }
+        }
+        world.insert_chunk(chunk);
+    }
+    // Wall at world x = 20 (local x = 4 of chunk cx=1), z in [0, 16).
+    for (int y = kFloorTop; y < 30; ++y) {
+        for (int z = 0; z < kChunkDepth; ++z) {
+            REQUIRE(world.set_block_world(20, y, z, BlockType::Stone));
+        }
+    }
+    return world;
+}
+
+void run_steps(Player& player, const World& world, const PlayerInput& input,
+               int steps) {
+    for (int i = 0; i < steps; ++i) {
+        player.step(Player::kFixedStep, input, world);
+    }
+}
+
+}  // namespace
+
+TEST_CASE("Flight hovers in place without input") {
+    World world = make_flight_world();
+    Player player(Vec3{8.5f, 15.0f, 8.5f});
+    CHECK_FALSE(player.flying());
+
+    player.set_flying(true);
+    CHECK(player.flying());
+    run_steps(player, world, PlayerInput{}, 120);  // 2 seconds
+
+    CHECK(is_near(player.position().y, 15.0f));
+    CHECK(is_near(player.position().x, 8.5f));
+    CHECK(is_near(player.velocity().y, 0.0f));
+    CHECK_FALSE(player.on_ground());
+}
+
+TEST_CASE("Flight ascends and descends under up/down input") {
+    World world = make_flight_world();
+    Player player(Vec3{8.5f, 15.0f, 8.5f});
+    player.set_flying(true);
+
+    PlayerInput up;
+    up.up = true;
+    run_steps(player, world, up, 60);  // 1 s at kFlySpeed
+    CHECK(is_near(player.position().y, 15.0f + Player::kFlySpeed, 0.05f));
+
+    PlayerInput down;
+    down.down = true;
+    run_steps(player, world, down, 60);
+    CHECK(is_near(player.position().y, 15.0f, 0.05f));
+}
+
+TEST_CASE("Flight still collides with floor and walls") {
+    World world = make_flight_world();
+
+    // Descend onto the floor and stay there (no tunnelling).
+    Player descend(Vec3{8.5f, 15.0f, 8.5f});
+    descend.set_flying(true);
+    PlayerInput down;
+    down.down = true;
+    run_steps(descend, world, down, 300);
+    CHECK(is_near(descend.position().y, static_cast<float>(kFloorTop)));
+    CHECK(descend.on_ground());
+
+    // Fly east (+X, yaw 90) into the wall plane at x = 20.
+    Player east(Vec3{8.5f, 15.0f, 8.5f}, /*yaw=*/90.0f);
+    east.set_flying(true);
+    PlayerInput forward;
+    forward.forward = true;
+    run_steps(east, world, forward, 300);
+    CHECK(east.position().x > 19.6f);
+    CHECK(east.position().x < 19.8f);  // stopped by the wall (20 - halfWidth)
+}
+
+TEST_CASE("Sprint flight covers twice the distance") {
+    World world = make_flight_world();
+
+    PlayerInput walk;
+    walk.forward = true;
+    Player walker(Vec3{8.5f, 15.0f, 8.5f});
+    walker.set_flying(true);
+    run_steps(walker, world, walk, 60);
+    const float walk_distance = 8.5f - walker.position().z;  // yaw 0 faces -Z
+
+    PlayerInput sprint;
+    sprint.forward = true;
+    sprint.sprint = true;
+    Player sprinter(Vec3{8.5f, 15.0f, 8.5f});
+    sprinter.set_flying(true);
+    run_steps(sprinter, world, sprint, 60);
+    const float sprint_distance = 8.5f - sprinter.position().z;
+
+    CHECK(is_near(walk_distance, Player::kFlySpeed, 0.05f));
+    CHECK(is_near(sprint_distance,
+                  Player::kFlySpeed * Player::kFlySprintMultiplier, 0.05f));
+}
+
+TEST_CASE("Toggling flight off mid-air resumes gravity") {
+    World world = make_flight_world();
+    Player player(Vec3{8.5f, 25.0f, 8.5f});
+    player.set_flying(true);
+    run_steps(player, world, PlayerInput{}, 30);
+    REQUIRE(is_near(player.position().y, 25.0f, 0.05f));  // hovering
+
+    player.set_flying(false);
+    CHECK_FALSE(player.flying());
+    CHECK(is_near(player.velocity().y, 0.0f));  // no leftover momentum
+    run_steps(player, world, PlayerInput{}, 600);
+    CHECK(player.on_ground());
+    CHECK(is_near(player.position().y, static_cast<float>(kFloorTop)));
+}
+
+namespace {
+
+// Pool world: lakebed top at y=10, water filling y in [10, 14) for
+// x in [4, 20), and a shore plateau with top at y=14 for x in [20, 32)
+// (the same height as the water surface, so a swimmer at the surface can
+// step straight onto it).
+World make_swim_world() {
+    World world{WorldGenerator{WorldGenParams{}}};
+    for (int cx : {-1, 0, 1}) {
+        Chunk chunk(ChunkCoord{cx, 0});
+        chunk.fill(BlockType::Stone);
+        for (int y = kFloorTop; y < kChunkHeight; ++y) {
+            for (int z = 0; z < kChunkDepth; ++z) {
+                for (int x = 0; x < kChunkWidth; ++x) {
+                    chunk.set(x, y, z, BlockType::Air);
+                }
+            }
+        }
+        world.insert_chunk(chunk);
+    }
+    for (int wz = 0; wz < kChunkDepth; ++wz) {
+        for (int wx = 4; wx < 20; ++wx) {
+            for (int wy = kFloorTop; wy < 14; ++wy) {
+                REQUIRE(world.set_block_world(wx, wy, wz, BlockType::Water));
+            }
+        }
+        for (int wx = 20; wx < 32; ++wx) {
+            for (int wy = kFloorTop; wy < 14; ++wy) {
+                REQUIRE(world.set_block_world(wx, wy, wz, BlockType::Stone));
+            }
+        }
+    }
+    return world;
+}
+
+}  // namespace
+
+TEST_CASE("Swimming sinks slowly and reports in-water state") {
+    World world = make_swim_world();
+    Player player(Vec3{12.5f, 13.5f, 8.5f});  // feet near the water surface
+    CHECK_FALSE(player.in_water());
+
+    run_steps(player, world, PlayerInput{}, 1);
+    CHECK(player.in_water());
+
+    run_steps(player, world, PlayerInput{}, 59);  // 1 s total, no input
+    CHECK(player.in_water());
+    CHECK(is_near(player.velocity().y, -Player::kSwimSinkSpeed, 0.15f));
+    CHECK(player.position().y < 12.5f);   // sank...
+    CHECK(player.position().y > 10.5f);   // ...but slowly (not terminal fall)
+}
+
+TEST_CASE("Holding jump swims upward out of the water") {
+    World world = make_swim_world();
+    Player player(Vec3{12.5f, 10.0f, 8.5f});  // standing on the lakebed
+    PlayerInput swim;
+    swim.jump = true;
+
+    float max_y = player.position().y;
+    for (int i = 0; i < 90; ++i) {
+        player.step(Player::kFixedStep, swim, world);
+        max_y = player.position().y > max_y ? player.position().y : max_y;
+    }
+    // Rose from the lakebed (10) to at least the surface level (14).
+    CHECK(max_y >= 14.0f);
+}
+
+TEST_CASE("Horizontal movement is slower while swimming") {
+    World world = make_swim_world();
+    Player player(Vec3{12.5f, 12.0f, 8.5f});  // yaw 0: forward is -Z
+    PlayerInput forward;
+    forward.forward = true;
+    run_steps(player, world, forward, 60);  // 1 s
+
+    const float distance = 8.5f - player.position().z;
+    CHECK(is_near(distance, Player::kWalkSpeed * Player::kSwimSpeedFactor, 0.15f));
+}
+
+TEST_CASE("A swimmer can climb out onto a 1-block shore") {
+    World world = make_swim_world();
+    Player player(Vec3{10.5f, 10.0f, 8.5f}, /*yaw=*/90.0f);  // face +X (shore)
+    PlayerInput swim_east;
+    swim_east.forward = true;
+    swim_east.jump = true;
+    // Track the climb-out itself: afterwards the bunny-hopping player may
+    // wander off the fixture's east edge and fall, which is fine.
+    bool reached_shore = false;
+    for (int i = 0; i < 600; ++i) {
+        player.step(Player::kFixedStep, swim_east, world);
+        if (player.position().x > 21.0f && player.position().y > 13.5f) {
+            reached_shore = true;
+        }
+    }
+    CHECK(reached_shore);
+}
+
+TEST_CASE("Falling into water decelerates to the sink speed") {
+    World world = make_swim_world();
+    Player player(Vec3{12.5f, 30.0f, 8.5f});
+    for (int i = 0; i < 600 && !player.in_water(); ++i) {
+        player.step(Player::kFixedStep, PlayerInput{}, world);
+    }
+    REQUIRE(player.in_water());
+    run_steps(player, world, PlayerInput{}, 30);
+    CHECK(player.velocity().y > -3.0f);  // no longer at terminal velocity
+    CHECK(is_near(player.velocity().y, -Player::kSwimSinkSpeed, 0.15f));
+}
+
+TEST_CASE("Flight overrides swimming") {
+    World world = make_swim_world();
+    Player player(Vec3{12.5f, 12.0f, 8.5f});  // inside the water volume
+    player.set_flying(true);
+    run_steps(player, world, PlayerInput{}, 10);
+    CHECK(player.flying());
+    CHECK_FALSE(player.in_water());
+    CHECK(is_near(player.position().y, 12.0f));  // hovering, not sinking
+}
+
+TEST_CASE("Day cycle wraps, lights noon and midnight (P2)") {
+    DayCycle cycle;
+    cycle.phase = 0.99f;
+    cycle.advance(DayCycle::kDayLengthSeconds * 0.02f);
+    CHECK(is_near(cycle.phase, 0.01f, 0.002f));
+    cycle.advance(0.0f);
+    cycle.advance(-5.0f);
+    CHECK(is_near(cycle.phase, 0.01f, 0.002f));  // non-positive dt ignored
+
+    // Noon: full daylight, classic sky, untinted light.
+    cycle.phase = 0.25f;
+    CHECK(is_near(cycle.sun_elevation(), 1.0f, 1e-3f));
+    CHECK(is_near(cycle.daylight(), 1.0f, 1e-3f));
+    const SkyColor noon_sky = cycle.sky_color();
+    CHECK(is_near(noon_sky.r, 0.40f, 0.01f));
+    CHECK(is_near(noon_sky.g, 0.75f, 0.01f));
+    CHECK(is_near(noon_sky.b, 1.00f, 0.01f));
+    const SkyColor noon_tint = cycle.sun_tint();
+    CHECK(is_near(noon_tint.r, 1.0f, 0.01f));
+    CHECK(is_near(noon_tint.g, 1.0f, 0.01f));
+    CHECK(is_near(noon_tint.b, 1.0f, 0.01f));
+    CHECK(cycle.hour_of_day() == 12);
+    CHECK(cycle.minute_of_day() == 720);  // minutes since midnight
+
+    // Midnight: no daylight, near-black sky, dim blue tint.
+    cycle.phase = 0.75f;
+    CHECK(is_near(cycle.daylight(), 0.0f, 1e-3f));
+    const SkyColor night_sky = cycle.sky_color();
+    CHECK(night_sky.r < 0.05f);
+    CHECK(night_sky.b < 0.12f);
+    const SkyColor night_tint = cycle.sun_tint();
+    CHECK(night_tint.b > night_tint.r);  // blue moonlight
+    CHECK(night_tint.g < 0.5f);
+    CHECK(cycle.hour_of_day() == 0);
+
+    // Sunrise/sunset are warm; clock reads 06:00 / 18:00.
+    cycle.phase = 0.0f;
+    CHECK(cycle.hour_of_day() == 6);
+    CHECK(cycle.minute_of_day() == 360);
+    const SkyColor dawn_sky = cycle.sky_color();
+    CHECK(dawn_sky.r > dawn_sky.b);
+    cycle.phase = 0.5f;
+    CHECK(cycle.hour_of_day() == 18);
+
+    // Morning brightens monotonically toward noon (before saturating).
+    cycle.phase = 0.02f;
+    const float early = cycle.daylight();
+    cycle.phase = 0.06f;
+    CHECK(cycle.daylight() > early);
+
+    // Start phase is a morning value.
+    cycle.phase = DayCycle::kStartPhase;
+    CHECK(cycle.hour_of_day() == 7);
+}
+
+TEST_CASE("Sky light seeds open columns at 15 (P2 block light)") {
+    Chunk chunk(ChunkCoord{0, 0});  // all air
+    const ChunkSnapshot snapshot = make_snapshot_from_chunk(chunk);
+    const ChunkLighting lighting = compute_lighting(snapshot);
+    CHECK(lighting.sky_at_world(snapshot, 8, 64, 8) == 15);
+    CHECK(lighting.sky_at_world(snapshot, 8, 0, 8) == 15);
+    CHECK(lighting.block_at_world(snapshot, 8, 64, 8) == 0);
+}
+
+TEST_CASE("Sky light decays down a sealed tunnel (P2 block light)") {
+    // Solid stone everywhere except an open sky shaft at the west edge
+    // and a 1-cell air tunnel at y=10, z=0: light enters only from the
+    // shaft mouth, losing 1 per cell along the tunnel.
+    const ChunkSnapshot snapshot = make_snapshot(
+        ChunkCoord{0, 0}, [](int x, int y, int z) -> BlockType {
+            if (x == -1) {
+                return BlockType::Air;  // open sky shaft (padded edge)
+            }
+            if (y == 10 && z == 0) {
+                return BlockType::Air;  // tunnel
+            }
+            return BlockType::Stone;
+        });
+    const ChunkLighting lighting = compute_lighting(snapshot);
+    CHECK(lighting.sky_at_world(snapshot, -1, 10, 0) == 15);  // shaft cell
+    // Centre is 9 steps east of the shaft: 15 - 9 = 6.
+    CHECK(lighting.sky_at_world(snapshot, 8, 10, 0) == 6);
+    CHECK(lighting.block_at_world(snapshot, 8, 10, 0) == 0);
+}
+
+TEST_CASE("Sky light attenuates by 2 per water cell (P2 block light)") {
+    const ChunkSnapshot snapshot = make_snapshot(
+        ChunkCoord{0, 0}, [](int, int y, int) -> BlockType {
+            if (y < 10) {
+                return BlockType::Stone;
+            }
+            if (y < 13) {
+                return BlockType::Water;
+            }
+            return BlockType::Air;
+        });
+    const ChunkLighting lighting = compute_lighting(snapshot);
+    CHECK(lighting.sky_at_world(snapshot, 8, 13, 8) == 15);  // air above water
+    CHECK(lighting.sky_at_world(snapshot, 8, 12, 8) == 13);  // top water cell
+    CHECK(lighting.sky_at_world(snapshot, 8, 11, 8) == 11);
+    CHECK(lighting.sky_at_world(snapshot, 8, 10, 8) == 9);
+}
+
+TEST_CASE("Glowstone emits block light that decays and stops at stone (P2)") {
+    Chunk chunk(ChunkCoord{0, 0});
+    chunk.set(8, 10, 8, BlockType::Glowstone);
+    const ChunkSnapshot snapshot = make_snapshot_from_chunk(chunk);
+    const ChunkLighting lighting = compute_lighting(snapshot);
+    CHECK(lighting.block_at_world(snapshot, 8, 10, 8) == 15);   // source cell
+    CHECK(lighting.block_at_world(snapshot, 9, 10, 8) == 14);   // 1 step
+    CHECK(lighting.block_at_world(snapshot, 8, 12, 8) == 13);   // 2 steps up
+    CHECK(lighting.block_at_world(snapshot, 12, 10, 8) == 11);  // 4 steps
+    // Opaque cells carry no sky light, and the lamp adds no sky light.
+    CHECK(lighting.sky_at_world(snapshot, 8, 10, 8) == 0);
+
+    // A lamp sealed inside a stone shell lights nothing outside it.
+    Chunk sealed(ChunkCoord{0, 0});
+    sealed.set(8, 10, 8, BlockType::Glowstone);
+    const int kShell[6][3] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0},
+                              {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+    for (const auto& offset : kShell) {
+        sealed.set(8 + offset[0], 10 + offset[1], 8 + offset[2],
+                   BlockType::Stone);
+    }
+    const ChunkSnapshot sealed_snapshot = make_snapshot_from_chunk(sealed);
+    const ChunkLighting sealed_lighting = compute_lighting(sealed_snapshot);
+    CHECK(sealed_lighting.block_at_world(sealed_snapshot, 8, 10, 8) == 15);
+    CHECK(sealed_lighting.block_at_world(sealed_snapshot, 10, 10, 8) == 0);
+    CHECK(sealed_lighting.block_at_world(sealed_snapshot, 8, 13, 8) == 0);
+}
+
+TEST_CASE("Mesher folds block light into vertex colours (P2)") {
+    // Sealed stone room with an air pocket; the floor block at (8,10,8)
+    // has its top face sampled in the air cell (8,11,8).
+    const auto room_snapshot = [](bool lamp) {
+        return make_snapshot(ChunkCoord{0, 0},
+                             [lamp](int x, int y, int z) -> BlockType {
+                                 if (lamp && x == 11 && y == 11 && z == 8) {
+                                     return BlockType::Glowstone;
+                                 }
+                                 const bool pocket = y >= 11 && y <= 13 &&
+                                                     x >= 5 && x <= 12 &&
+                                                     z >= 5 && z <= 12;
+                                 return pocket ? BlockType::Air
+                                               : BlockType::Stone;
+                             });
+    };
+    const auto floor_top_grays = [](const ChunkSnapshot& snapshot) {
+        const ChunkMeshData mesh = build_chunk_mesh(snapshot);
+        std::vector<int> grays;
+        for (const SubMeshData& sub : mesh.submeshes) {
+            for (std::size_t f = 0; f < sub.face_count(); ++f) {
+                if (sub.normals[(f * 4u) * 3u + 1u] != 1.0f) {
+                    continue;  // not a top face
+                }
+                float cx = 0.0f, cy = 0.0f, cz = 0.0f;
+                for (int c = 0; c < 4; ++c) {
+                    cx += sub.positions[(f * 4u + static_cast<std::size_t>(c)) * 3u];
+                    cy += sub.positions[(f * 4u + static_cast<std::size_t>(c)) * 3u + 1u];
+                    cz += sub.positions[(f * 4u + static_cast<std::size_t>(c)) * 3u + 2u];
+                }
+                if (std::fabs(cx / 4.0f - 8.5f) < 0.01f &&
+                    std::fabs(cy / 4.0f - 11.0f) < 0.01f &&
+                    std::fabs(cz / 4.0f - 8.5f) < 0.01f) {
+                    for (int c = 0; c < 4; ++c) {
+                        grays.push_back(
+                            sub.colors[(f * 4u + static_cast<std::size_t>(c)) * 4u]);
+                    }
+                }
+            }
+        }
+        return grays;
+    };
+
+    const std::vector<int> dark = floor_top_grays(room_snapshot(false));
+    const std::vector<int> lit = floor_top_grays(room_snapshot(true));
+    REQUIRE(dark.size() == 4u);
+    REQUIRE(lit.size() == 4u);
+    // Sealed room: sky 0 -> light curve 0.30 -> gray ~76.
+    CHECK(dark[0] >= 74);
+    CHECK(dark[0] <= 78);
+    // Lamp 3 cells from the sampled cell: block level 12 -> curve 0.879.
+    CHECK(lit[0] > 200);
+    CHECK(lit[0] > dark[0] + 100);
+}
+
+TEST_CASE("block_change_affects_light classifies edits (P2)") {
+    using B = BlockType;
+    CHECK(block_change_affects_light(B::Air, B::Stone));       // opacity
+    CHECK(block_change_affects_light(B::Air, B::Glowstone));   // emission
+    CHECK(block_change_affects_light(B::Glowstone, B::Air));   // removal
+    CHECK(block_change_affects_light(B::Air, B::Water));       // attenuation
+    CHECK(block_change_affects_light(B::Stone, B::Glass));     // opacity loss
+    CHECK_FALSE(block_change_affects_light(B::Stone, B::Dirt));
+    CHECK_FALSE(block_change_affects_light(B::Grass, B::Dirt));
+    CHECK_FALSE(block_change_affects_light(B::Water, B::Leaves));  // both cost 2
+    CHECK_FALSE(block_change_affects_light(B::Stone, B::Stone));
+}
+
+TEST_CASE("Light-affecting edits invalidate a 5x5 neighbourhood (P2)") {
+    const std::vector<ChunkCoord> wide = affected_chunks(8, 8, true);
+    CHECK(wide.size() == 25u);
+    CHECK(wide.front() == ChunkCoord{0, 0});
+    for (std::size_t i = 0; i < wide.size(); ++i) {
+        for (std::size_t j = i + 1; j < wide.size(); ++j) {
+            CHECK_FALSE(wide[i] == wide[j]);  // no duplicates
+        }
+    }
+    bool corner = false;
+    bool edge = false;
+    for (const ChunkCoord coord : wide) {
+        corner = corner || (coord == ChunkCoord{2, 2});
+        edge = edge || (coord == ChunkCoord{-2, 1});
+    }
+    CHECK(corner);  // (+2,+2) diagonal included
+    CHECK(edge);    // (-2,+1) included
+
+    // Border cells still dedupe to exactly 25 unique chunks.
+    CHECK(affected_chunks(0, 0, true).size() == 25u);
+    // Default behaviour is unchanged.
+    CHECK(affected_chunks(8, 8).size() == 1u);
+    CHECK(affected_chunks(0, 8).size() == 2u);
+}
+
+TEST_CASE("Render pose interpolates between physics steps (P2)") {
+    World world = make_flight_world();
+    Player player(Vec3{8.5f, 15.0f, 8.5f});
+    player.set_flying(true);
+
+    // Before any step the bracket is collapsed: every alpha is the eye.
+    const Player::RenderPose initial = player.render_pose(0.0f);
+    CHECK(is_near(initial.eye.x, 8.5f));
+    CHECK(is_near(initial.eye.y, 15.0f + Player::kEyeHeight));
+    CHECK(is_near(player.render_pose(0.7f).eye.z, initial.eye.z));
+
+    PlayerInput forward{};
+    forward.forward = true;  // yaw 0 -> -Z at fly speed
+    run_steps(player, world, forward, 30);
+
+    const Player::RenderPose at_prev = player.render_pose(0.0f);
+    const Player::RenderPose at_curr = player.render_pose(1.0f);
+    const Player::RenderPose at_mid = player.render_pose(0.5f);
+
+    // alpha 1 is exactly the live eye position.
+    CHECK(is_near(at_curr.eye.x, player.eye_position().x));
+    CHECK(is_near(at_curr.eye.y, player.eye_position().y));
+    CHECK(is_near(at_curr.eye.z, player.eye_position().z));
+    // The bracket spans exactly one step of travel at fly speed.
+    CHECK(at_prev.eye.z > at_curr.eye.z);  // moving -Z: prev is behind
+    CHECK(is_near(at_prev.eye.z - at_curr.eye.z,
+                  Player::kFlySpeed * Player::kFixedStep, 0.01f));
+    // Midpoint is the average of the bracket ends.
+    CHECK(is_near(at_mid.eye.z, (at_prev.eye.z + at_curr.eye.z) * 0.5f));
+    CHECK(is_near(at_mid.eye.y, at_curr.eye.y));
+    // Out-of-range alphas clamp to the bracket ends.
+    CHECK(is_near(player.render_pose(2.0f).eye.z, at_curr.eye.z));
+    CHECK(is_near(player.render_pose(-1.0f).eye.z, at_prev.eye.z));
+    // Look direction tracks the current yaw/pitch (mouse is pre-step).
+    CHECK(is_near(at_mid.forward.x, player.forward().x));
+    CHECK(is_near(at_mid.forward.y, player.forward().y));
+    CHECK(is_near(at_mid.forward.z, player.forward().z));
+}
+
+TEST_CASE("Teleport and snap collapse the interpolation bracket (P2)") {
+    World world = make_flight_world();
+    Player player(Vec3{8.5f, 15.0f, 8.5f});
+    player.set_flying(true);
+    PlayerInput forward{};
+    forward.forward = true;
+    run_steps(player, world, forward, 30);
+
+    // Teleport: even alpha 0 renders the new spot (no swoop backwards).
+    player.set_position(Vec3{2.5f, 20.0f, 2.5f});
+    const Player::RenderPose teleported = player.render_pose(0.0f);
+    CHECK(is_near(teleported.eye.x, 2.5f));
+    CHECK(is_near(teleported.eye.y, 20.0f + Player::kEyeHeight));
+    CHECK(is_near(teleported.eye.z, 2.5f));
+
+    // Steps reopen the bracket; an explicit snap collapses it again.
+    run_steps(player, world, forward, 10);
+    CHECK(player.render_pose(0.0f).eye.z >
+          player.eye_position().z);  // bracket open (moving -Z)
+    player.snap_render_state();
+    CHECK(is_near(player.render_pose(0.0f).eye.z,
+                  player.eye_position().z));
+    CHECK(is_near(player.render_pose(0.25f).eye.z,
+                  player.eye_position().z));
+}
+
+TEST_CASE("Transparent faces sort far-to-near along the view axis (P2)") {
+    const auto quad_at = [](float z) {
+        SubMeshData sub;
+        sub.positions = {-0.5f, -0.5f, z, 0.5f, -0.5f, z,
+                         0.5f, 0.5f, z,   -0.5f, 0.5f, z};
+        sub.normals = {0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1};
+        sub.texcoords = {0, 0, 1, 0, 1, 1, 0, 1};
+        sub.colors = {255, 255, 255, 255, 255, 255, 255, 255,
+                      255, 255, 255, 255, 255, 255, 255, 255};
+        sub.indices = {0, 1, 2, 0, 2, 3};
+        return sub;
+    };
+    SubMeshData near_a = quad_at(-2.0f);
+    SubMeshData far_quad = quad_at(-10.0f);
+    SubMeshData near_b = quad_at(-2.0f);  // same depth as near_a
+
+    const std::array<const SubMeshData*, 3> subs{&near_a, &far_quad, &near_b};
+    const std::vector<TransparentFace> faces =
+        sort_transparent_faces(subs, Vec3{0, 0, 0}, Vec3{0, 0, -1});
+    REQUIRE(faces.size() == 3u);
+    CHECK(faces[0].submesh == &far_quad);  // farthest first
+    CHECK(is_near(faces[0].view_depth, 10.0f));
+    // Equal depths keep input order (stable sort).
+    CHECK(faces[1].submesh == &near_a);
+    CHECK(faces[2].submesh == &near_b);
+    CHECK(is_near(faces[1].view_depth, 2.0f));
+    CHECK(faces[0].face_index == 0u);
+
+    // Empty input sorts to nothing; nullptrs are skipped.
+    const std::span<const SubMeshData* const> none;
+    CHECK(sort_transparent_faces(none, Vec3{}, Vec3{0, 0, -1}).empty());
+    const std::array<const SubMeshData*, 2> with_null{nullptr, &near_a};
+    CHECK(sort_transparent_faces(with_null, Vec3{}, Vec3{0, 0, -1}).size() == 1u);
+}
+
+TEST_CASE("sort_transparent_faces covers real mesher output (P2)") {
+    Chunk chunk(ChunkCoord{0, 0});
+    chunk.set(5, 10, 5, BlockType::Glass);
+    const ChunkMeshData mesh = build_chunk_mesh(chunk);
+    REQUIRE(mesh.transparent_submeshes.size() == 1u);
+    const SubMeshData& sub = mesh.transparent_submeshes[0];
+    const std::array<const SubMeshData*, 1> subs{&sub};
+
+    // Eye at z=20 looking along -Z: the glass north face (z=5) is the
+    // farthest; the south face (z=6) is nearest.
+    const std::vector<TransparentFace> faces = sort_transparent_faces(
+        subs, Vec3{5.5f, 10.5f, 20.0f}, Vec3{0, 0, -1});
+    REQUIRE(faces.size() == 6u);
+    CHECK(is_near(faces.front().view_depth, 15.0f, 0.01f));
+    CHECK(is_near(faces.back().view_depth, 14.0f, 0.01f));
+    // Every face of the submesh appears exactly once.
+    std::array<int, 6> seen{};
+    seen.fill(0);
+    for (const TransparentFace& face : faces) {
+        REQUIRE(face.face_index < 6u);
+        seen[face.face_index] += 1;
+    }
+    for (const int count : seen) {
+        CHECK(count == 1);
+    }
+}

@@ -41,6 +41,7 @@ find_package(Threads REQUIRED)
 add_library(cubestead_engine STATIC
     engine/free_camera.cpp
     engine/fps_counter.cpp
+    engine/day_cycle.cpp
     engine/frustum.cpp
     engine/job_system.cpp
     engine/voxel_raycast.cpp)
@@ -76,6 +77,8 @@ target_compile_features(fastnoise_lite INTERFACE cxx_std_20)
 # -----------------------------------------------------------------------------
 add_library(cubestead_game STATIC
     game/editing.cpp
+    game/lighting.cpp
+    game/transparent_sort.cpp
     game/hotbar.cpp
     game/atlas.cpp
     game/chunk_mesher.cpp
@@ -155,7 +158,8 @@ if(BUILD_TESTING)
         tests/m3_tests.cpp
     tests/m4_tests.cpp
     tests/m5_tests.cpp
-    tests/m6_tests.cpp)
+    tests/m6_tests.cpp
+    tests/p2_tests.cpp)
     target_link_libraries(cubestead_tests PRIVATE
         cubestead::engine cubestead::game doctest::doctest)
     cubestead_apply_warnings(cubestead_tests)

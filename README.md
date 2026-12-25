@@ -9,6 +9,18 @@ original — no Mojang assets.
 endless seeded voxel world, and your world survives a restart. Terrain grows trees and hides cave
 tunnels; water, glass, and leaves are transparent; faces are shaded per direction with baked
 ambient occlusion; and break/place/footstep sounds are synthesized procedurally (no audio assets).
+The first P2 extra is in: press E for the inventory picker, which assigns any block to the
+currently selected hotbar slot (the arrangement is saved with the world). F toggles creative
+flight (Space up / Left Ctrl down, Shift boosts; still collides with blocks, ignores gravity,
+and is not persisted — loading a save always starts grounded). Swimming works too: you sink
+slowly in water and hold Space to swim up (and out onto a 1-block shore). The sun cycles over
+8 minutes through dawn, day, dusk, and night (sky colour and light tint follow, the phase is
+saved with the world, and the HUD shows a clock). Glowstone (hotbar slot 9, or assign it
+via E) is a light source: place it to light caves and rooms — sky light and lamplight both
+flood-fill through the world, so shaded areas, overhangs, and underground tunnels fall dark
+while glowstone pools brighten their surroundings. Movement is interpolated between the fixed 60 Hz physics steps,
+so the view glides smoothly at any refresh rate. Transparent blocks (water, glass, leaves)
+are sorted face-by-face back-to-front, so overlapping translucency blends correctly.
 Chunks (16 × 128 × 16) generate and mesh on worker threads around you, upload on the main thread,
 and unload out of radius so memory stays bounded. The player is a 0.6 × 1.8 × 0.6 box with gravity,
 jumping, and sprinting, collided against the voxel grid at a fixed 60 Hz physics step — including
@@ -65,15 +77,15 @@ ctest --test-dir build
 
 You spawn standing on the terrain near the origin looking north. Chunks stream in around you
 (render radius 4 chunks, i.e. 9 × 9) and unload behind you as you walk — new terrain appears at
-the edges instead of the view freezing. Physics steps at a fixed 60 Hz regardless of framerate.
+the edges instead of the view freezing. Physics steps at a fixed 60 Hz regardless of framerate, with the camera pose interpolated
+between steps so motion looks smooth on high-refresh displays too.
 The HUD shows the FPS, meshed/wanted chunk counts, drawn (frustum-culled) chunks, total faces,
 in-flight jobs, and your position/speed/grounded state. The targeted block within 6 blocks is
 wireframe-highlighted around the centre crosshair, and the 9-slot hotbar sits at the bottom centre
 with the selected slot outlined and its block name shown above. The HUD also counts edited chunks
 and marks unsaved edits with `*unsaved`. Esc opens the pause menu instead of quitting; saving is
 explicit there (Save / Save & Title), with a safety net that auto-saves if you close the window
-with unsaved edits. (The old free-fly camera is retired
-for now; creative flight is a later P2 extra.)
+with unsaved edits. (The old free-fly camera is retired.)
 
 | Input | Action |
 | --- | --- |
@@ -85,6 +97,9 @@ for now; creative flight is a later P2 extra.)
 | Right mouse button | Place the selected block against the highlighted face |
 | `1`–`9` | Select hotbar slot 1–9 |
 | Mouse wheel | Cycle the hotbar selection (wraps around) |
+| `E` | Inventory: assign the clicked block to the selected hotbar slot |
+| `F` | Toggle creative flight (Space up / Left Ctrl down, Shift boosts) |
+| `Space` (in water) | Swim up (release to sink slowly) |
 | `Esc` | Pause menu (in game) / quit (on the title menu) |
 | Window close button | Quit (auto-saves unsaved edits) |
 
@@ -93,24 +108,28 @@ for now; creative flight is a later P2 extra.)
 - `engine/` — reusable, game-independent code: `window` (RAII raylib window), `free_camera`
   (yaw/pitch free-fly camera), `fps_counter` (smoothed FPS for the HUD), `vec3` (small vector maths),
   `job_system` (thread pool with futures), `frustum` (camera frustum planes for culling), and
-  `voxel_raycast` (DDA grid traversal for targeting blocks).
+  `voxel_raycast` (DDA grid traversal for targeting blocks), and `day_cycle` (sun phase to
+  sky colour/light tint maths for the day-night cycle).
 - `game/` — Cubestead itself, built as the platform-independent `cubestead_game` library plus the
   app-only raylib glue: `block` (block types/properties), `chunk` (16 × 128 × 16 block storage and
-  world/chunk coordinate conversion), `atlas` (procedural 128 × 128 placeholder atlas: eleven
+  world/chunk coordinate conversion), `atlas` (procedural 128 × 128 placeholder atlas: twelve
   16 × 16 tiles in a 4 × 4 padded grid), `chunk_mesher` (pure face-culled mesh builder — per-face shading and ambient occlusion baked into
   vertex colours, transparent blocks split into a second pass, submeshes split before raylib's
   65,536-vertex limit), `chunk_snapshot` (centre chunk + neighbour halo, the mesher input),
+  `transparent_sort` (per-face back-to-front ordering for the transparent pass),
+  `lighting` (two-channel sky/block-light flood fill over the snapshot, folded into the
+  mesher's vertex colours),
   `worldgen` (seeded FastNoiseLite heightmap terrain with cave worms and hashed tree placement),
   `world` (loaded-chunk store), `chunk_streamer`
   (coordinates worker generation/meshing around the player, remeshes edited chunks, replays
   edited-chunk overlays when chunks regenerate, and bounds memory by unloading far chunks), `player` (fixed-step character controller: gravity, jumping, sprinting, and axis-separated AABB collision against the voxel world), `editing` (6-block DDA targeting from the
   eye, break/place rules including no-placing-inside-the-player, and which chunks an edit affects),
-  `hotbar` (the 9-slot block picker for keys 1–9 and the mouse wheel), `save` (the binary world
+  `hotbar` (the 9-slot hotbar: keys 1–9, wheel, and inventory reassignment), `save` (the binary world
   save: name, seed, player transform, hotbar slot, settings, and every edited chunk — the format
   is documented in the header), `sfx` (procedural break/place/footstep sounds as filtered-noise
   bursts — app build only), `sample_chunk` (the handcrafted M1 demo chunk, now only a mesher test fixture),
   `world_renderer` (shared atlas texture/material, per-chunk GPU meshes, frustum-culled draws in an
-  opaque pass plus a blended, back-to-front transparent pass — app build only), and `main.cpp`
+  opaque pass plus a blended transparent pass sorted per-face back-to-front — app build only), and `main.cpp`
   (title/pause menus, settings, and the state machine tying it
   together).
 - `tests/` — doctest unit tests for the engine and game logic (`ctest`).

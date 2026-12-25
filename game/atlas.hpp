@@ -37,7 +37,8 @@ enum class Tile : std::uint8_t {
     Leaves,
     Planks,
     Glass,
-    Count,  // sentinel (11 tiles are used; the grid has room for 16)
+    Glowstone,
+    Count,  // sentinel (12 tiles are used; the grid has room for 16)
 };
 
 inline constexpr int kTileSizePx = 16;
@@ -98,6 +99,8 @@ struct UvRect {
             return Tile::Planks;
         case BlockType::Glass:
             return Tile::Glass;
+        case BlockType::Glowstone:
+            return Tile::Glowstone;
         case BlockType::Air:
         case BlockType::Count:
         default:

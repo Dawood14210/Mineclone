@@ -91,7 +91,8 @@ BlockEditResult place_block(World& world, const engine::RaycastHit& hit,
     return make_result(true, x, y, z, previous, type);
 }
 
-std::vector<ChunkCoord> affected_chunks(int block_x, int block_z) {
+std::vector<ChunkCoord> affected_chunks(int block_x, int block_z,
+                                        bool affects_light) {
     const ChunkCoord chunk = chunk_of(block_x, block_z);
     const int local_x = chunk_local_coord(block_x);
     const int local_z = chunk_local_coord(block_z);
@@ -109,6 +110,23 @@ std::vector<ChunkCoord> affected_chunks(int block_x, int block_z) {
     }
     if (local_z == kChunkDepth - 1) {
         affected.push_back(ChunkCoord{chunk.x, chunk.z + 1});
+    }
+    if (affects_light) {
+        // Light propagates past the border: remesh the 5x5 neighbourhood
+        // (skipping coords already listed) so glow and freed sky light
+        // settle everywhere they reach.
+        for (int dz = -2; dz <= 2; ++dz) {
+            for (int dx = -2; dx <= 2; ++dx) {
+                const ChunkCoord candidate{chunk.x + dx, chunk.z + dz};
+                bool seen = false;
+                for (const ChunkCoord listed : affected) {
+                    seen = seen || (listed == candidate);
+                }
+                if (!seen) {
+                    affected.push_back(candidate);
+                }
+            }
+        }
     }
     return affected;
 }

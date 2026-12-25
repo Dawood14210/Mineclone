@@ -61,7 +61,10 @@ struct BlockEditResult {
 // Chunks whose meshes a change at this cell can affect: the containing
 // chunk, plus the orthogonal neighbour chunk when the cell sits on a
 // chunk border (local x/z == 0 or == 15). Ordered centre, west, east,
-// north, south.
-[[nodiscard]] std::vector<ChunkCoord> affected_chunks(int block_x, int block_z);
+// north, south. When `affects_light` is set (see
+// block_change_affects_light), the flood-fill glow/shadow reaches
+// further, so the full 5x5 neighbourhood is included instead.
+[[nodiscard]] std::vector<ChunkCoord> affected_chunks(int block_x, int block_z,
+                                                      bool affects_light = false);
 
 }  // namespace cubestead::game

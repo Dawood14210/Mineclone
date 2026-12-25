@@ -3,6 +3,7 @@
 #include <utility>
 
 #include "atlas.hpp"
+#include "lighting.hpp"
 
 namespace cubestead::game {
 namespace {
@@ -77,6 +78,13 @@ constexpr FaceDef kFaceDefs[] = {
 // AO level (0 = fully occluded corner .. 3 = open) to brightness.
 inline constexpr float kAoBrightness[4] = {0.52f, 0.68f, 0.84f, 1.0f};
 
+// Combined light level (max of sky/block channels, 0..15) to a brightness
+// curve: 15 (open surface / beside glowstone) is unchanged at 1.0, total
+// darkness still reads at 0.30 so caves are moody but navigable.
+inline constexpr float kLightCurve[16] = {
+    0.300f, 0.370f, 0.426f, 0.478f, 0.527f, 0.575f, 0.621f, 0.666f,
+    0.710f, 0.754f, 0.796f, 0.838f, 0.879f, 0.920f, 0.960f, 1.000f};
+
 [[nodiscard]] std::size_t sanitized_vertex_limit(std::size_t requested) noexcept {
     if (requested < 4u) {
         return 4u;
@@ -115,13 +123,23 @@ inline constexpr float kAoBrightness[4] = {0.52f, 0.68f, 0.84f, 1.0f};
 }
 
 void append_face(SubMeshData& submesh, const FaceDef& def, const UvRect& rect,
-                 const ChunkSnapshot& snapshot, int block_x, int block_y,
-                 int block_z) {
+                 const ChunkSnapshot& snapshot, const ChunkLighting& lighting,
+                 int block_x, int block_y, int block_z) {
     const std::uint16_t base = static_cast<std::uint16_t>(submesh.vertex_count());
     const int axis = def.normal[0] != 0.0f ? 0 : (def.normal[1] != 0.0f ? 1 : 2);
     const int t1 = (axis + 1) % 3;
     const int t2 = (axis + 2) % 3;
     const float shade = face_shade(def.face);
+    // Light is sampled in the cell just outside the face (the air the
+    // face shines into), so ground beside glowstone lights up correctly.
+    const int sky_level =
+        lighting.sky_at_world(snapshot, block_x + def.dx, block_y + def.dy,
+                              block_z + def.dz);
+    const int block_level =
+        lighting.block_at_world(snapshot, block_x + def.dx, block_y + def.dy,
+                                block_z + def.dz);
+    const float light_curve =
+        kLightCurve[sky_level > block_level ? sky_level : block_level];
     int ao[4] = {};
 
     for (int i = 0; i < 4; ++i) {
@@ -134,7 +152,7 @@ void append_face(SubMeshData& submesh, const FaceDef& def, const UvRect& rect,
         submesh.texcoords.push_back(rect.u0 + def.uv[i][0] * (rect.u1 - rect.u0));
         submesh.texcoords.push_back(rect.v0 + def.uv[i][1] * (rect.v1 - rect.v0));
         ao[i] = vertex_ao_level(snapshot, block_x, block_y, block_z, def, i, t1, t2);
-        const float brightness = shade * kAoBrightness[ao[i]];
+        const float brightness = shade * kAoBrightness[ao[i]] * light_curve;
         const auto gray = static_cast<std::uint8_t>(brightness * 255.0f + 0.5f);
         submesh.colors.push_back(gray);
         submesh.colors.push_back(gray);
@@ -177,6 +195,7 @@ bool face_visible(BlockType block, BlockType neighbor) noexcept {
 ChunkMeshData build_chunk_mesh(const ChunkSnapshot& snapshot,
                                const MesherOptions& options) {
     const std::size_t limit = sanitized_vertex_limit(options.max_vertices_per_submesh);
+    const ChunkLighting lighting = compute_lighting(snapshot);
 
     ChunkMeshData result;
     SubMeshData current_opaque;
@@ -223,7 +242,8 @@ ChunkMeshData build_chunk_mesh(const ChunkSnapshot& snapshot,
                     }
                     const UvRect rect =
                         tile_uv_rect(tile_for_face(block, def.face));
-                    append_face(current, def, rect, snapshot, world_x, y, world_z);
+                    append_face(current, def, rect, snapshot, lighting, world_x,
+                                y, world_z);
                 }
             }
         }
