@@ -60,6 +60,9 @@ public:
     StreamerUpdate update(ChunkCoord focus);
 
     [[nodiscard]] const World& world() const noexcept { return world_; }
+    // Mutable access for the owning (main) thread, e.g. priming the spawn
+    // area or, from M4, applying player edits. Never call from a worker.
+    [[nodiscard]] World& world() noexcept { return world_; }
     [[nodiscard]] int render_radius() const noexcept { return render_radius_; }
     [[nodiscard]] std::size_t meshed_count() const noexcept {
         return meshed_.size();

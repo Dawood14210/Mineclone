@@ -5,13 +5,14 @@ built toward a reusable engine layer in `engine/` (independent of `game/`) plus 
 `game/`. The full brief lives in [docs/PRD.md](docs/PRD.md). All names, textures, and sounds are
 original — no Mojang assets.
 
-**Status: M2 (world streaming).** A window titled *Cubestead* over an endless seeded voxel world.
-Chunks (16 × 128 × 16) generate and mesh on worker threads around the camera and upload on the main
-thread; out-of-radius chunks unload so memory stays bounded. Terrain is a FastNoiseLite heightmap:
-grass, dirt, and stone, with sand beaches and water below sea level 48 — the same seed always
-produces the same world (the seed is fixed at 1337 for now; choosing it in a menu arrives in M5).
-Only chunks inside the view frustum are drawn. Free-flying camera, FPS/chunk-stats HUD, and unit
-tests included. Player physics, editing, and saving arrive in later milestones (M3–M5).
+**Status: M3 (player movement).** A walkable character in an endless seeded voxel world. Chunks
+(16 × 128 × 16) generate and mesh on worker threads around you, upload on the main thread, and
+unload out of radius so memory stays bounded. The player is a 0.6 × 1.8 × 0.6 box with gravity,
+jumping, and sprinting, collided against the voxel grid at a fixed 60 Hz physics step — including
+across chunk borders — so there is no falling or clipping through blocks. Terrain is a
+FastNoiseLite heightmap: grass, dirt, and stone, with sand beaches and water below sea level 48
+(the seed is fixed at 1337 for now; choosing it in a menu arrives in M5). Only frustum-visible
+chunks are drawn. Block editing arrives in M4, saving/menus in M5.
 
 ## Build
 
@@ -53,18 +54,20 @@ ctest --test-dir build
 
 ## Controls (free camera)
 
-You spawn above the origin looking north. Chunks stream in around the camera (render radius
-4 chunks, i.e. 9 × 9) and unload behind you, so fly any direction as far as you like — new terrain
-appears at the edges instead of the view freezing. The HUD shows the FPS, meshed/wanted chunk
-counts, how many chunks were drawn (the rest were frustum-culled), total faces, and in-flight jobs.
+You spawn standing on the terrain near the origin looking north. Chunks stream in around you
+(render radius 4 chunks, i.e. 9 × 9) and unload behind you as you walk — new terrain appears at
+the edges instead of the view freezing. Physics steps at a fixed 60 Hz regardless of framerate.
+The HUD shows the FPS, meshed/wanted chunk counts, drawn (frustum-culled) chunks, total faces,
+in-flight jobs, and your position/speed/grounded state. (The old free-fly camera is retired for
+now; creative flight is a later P2 extra.)
 
 | Input | Action |
 | --- | --- |
 | Mouse | Look around (cursor captured) |
-| `W` / `A` / `S` / `D` | Move forward / left / back / right |
-| `Space` or `E` | Fly up |
+| `W` / `A` / `S` / `D` | Walk forward / left / back / right |
+| `Space` | Jump |
 | `Q` | Fly down |
-| Left `Shift` | Boost (3× speed) |
+| Left `Shift` | Sprint (1.8× speed) |
 | `Esc` or window close button | Quit |
 
 ## Layout
@@ -79,7 +82,7 @@ counts, how many chunks were drawn (the rest were frustum-culled), total faces, 
   raylib's 65,536-vertex limit), `chunk_snapshot` (centre chunk + neighbour halo, the mesher input),
   `worldgen` (seeded FastNoiseLite heightmap terrain), `world` (loaded-chunk store), `chunk_streamer`
   (coordinates worker generation/meshing around the player and bounds memory by unloading far
-  chunks), `sample_chunk` (the handcrafted M1 demo chunk, now only a mesher test fixture),
+  chunks), `player` (fixed-step character controller: gravity, jumping, sprinting, and axis-separated AABB collision against the voxel world), `sample_chunk` (the handcrafted M1 demo chunk, now only a mesher test fixture),
   `world_renderer` (shared atlas texture/material, per-chunk GPU meshes, frustum-culled draws — app
   build only), and `main.cpp`. Player, UI, and saves will join them.
 - `tests/` — doctest unit tests for the engine and game logic (`ctest`).

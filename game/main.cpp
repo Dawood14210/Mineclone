@@ -1,18 +1,20 @@
-// Cubestead - M2 entry point.
+// Cubestead - M3 entry point.
 //
-// Opens a window titled "Cubestead" over a seeded, streamed voxel world:
-// chunks generate and mesh on worker threads around the camera and upload
-// to the GPU on the main thread as they finish; out-of-radius chunks are
-// unloaded so memory stays bounded however far you fly. Only chunks inside
-// the view frustum are drawn. Terrain is a FastNoiseLite heightmap (grass,
-// dirt, stone, sand beaches, water below sea level 48), textured with the
-// runtime-generated placeholder atlas (real art arrives in P1).
+// Opens a window titled "Cubestead" with a walkable player in a seeded,
+// streamed voxel world (M2): chunks generate/mesh on worker threads around
+// the player and upload on the main thread, out-of-radius chunks unload,
+// and only frustum-visible chunks draw. The player (0.6 x 1.8 x 0.6 box)
+// walks, sprints, and jumps with gravity and AABB collision against the
+// voxel grid — including across chunk borders — integrated at a fixed
+// 60 Hz step independent of render framerate. Terrain is a FastNoiseLite
+// heightmap textured with the runtime placeholder atlas (real art in P1).
 //
-// Controls: mouse look, W/A/S/D move, Space/E up, Q down, Left Shift boost,
-// Esc (or the window close button) quits. Fly north/south/east/west for a
-// while: new terrain streams in at the edges instead of freezing the view.
+// Controls: mouse look, WASD walk, Space jump, Left Shift sprint,
+// Esc (or the window close button) quits. (The M0-M2 free-fly camera is
+// retired for now; creative flight is a P2 feature.)
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <utility>
 
@@ -21,8 +23,8 @@
 #include "chunk.hpp"
 #include "chunk_streamer.hpp"
 #include "fps_counter.hpp"
-#include "free_camera.hpp"
 #include "frustum.hpp"
+#include "player.hpp"
 #include "vec3.hpp"
 #include "window.hpp"
 #include "world_renderer.hpp"
@@ -30,8 +32,6 @@
 
 namespace {
 
-using cubestead::engine::FreeCamera;
-using cubestead::engine::FreeCameraInput;
 using cubestead::engine::FpsCounter;
 using cubestead::engine::Frustum;
 using cubestead::engine::Vec3;
@@ -39,44 +39,46 @@ using cubestead::engine::Window;
 using cubestead::engine::WindowConfig;
 using cubestead::game::ChunkCoord;
 using cubestead::game::ChunkStreamer;
+using cubestead::game::Player;
+using cubestead::game::PlayerInput;
 using cubestead::game::WorldGenParams;
 using cubestead::game::WorldGenerator;
 using cubestead::game::WorldRenderer;
 
 constexpr float kMouseSensitivity = 0.15f;  // degrees per pixel of mouse movement
 constexpr float kMaxDeltaSeconds = 0.1f;    // ignore huge hitches (e.g. dragging)
+constexpr int kMaxPhysicsStepsPerFrame = 5;  // drop backlog instead of spiralling
 // A sky-blue clear colour and off-white HUD text, as literal RGBA.
 constexpr Color kSkyColor{102, 191, 255, 255};
 constexpr Color kTextColor{245, 245, 245, 255};
 
-// Converts our platform-independent camera to raylib's Camera3D.
-// target = position + forward (raylib cameras look at their target).
-[[nodiscard]] Camera3D to_raylib_camera(const FreeCamera& camera) {
+// Converts our platform-independent player look to raylib's Camera3D.
+// target = eye + forward (raylib cameras look at their target).
+[[nodiscard]] Camera3D to_raylib_camera(const Player& player) {
     Camera3D result{};
-    const Vec3 pos = camera.position();
-    const Vec3 fwd = camera.forward();
-    result.position = Vector3{pos.x, pos.y, pos.z};
-    result.target = Vector3{pos.x + fwd.x, pos.y + fwd.y, pos.z + fwd.z};
+    const Vec3 eye = player.eye_position();
+    const Vec3 fwd = player.forward();
+    result.position = Vector3{eye.x, eye.y, eye.z};
+    result.target = Vector3{eye.x + fwd.x, eye.y + fwd.y, eye.z + fwd.z};
     result.up = Vector3{0.0f, 1.0f, 0.0f};
-    result.fovy = camera.fov_degrees();
+    result.fovy = player.fov_degrees();
     result.projection = CAMERA_PERSPECTIVE;
     return result;
 }
 
-[[nodiscard]] FreeCameraInput read_input() {
-    FreeCameraInput input{};
+[[nodiscard]] PlayerInput read_input() {
+    PlayerInput input{};
     input.forward = IsKeyDown(KEY_W);
     input.back = IsKeyDown(KEY_S);
     input.left = IsKeyDown(KEY_A);
     input.right = IsKeyDown(KEY_D);
-    input.up = IsKeyDown(KEY_SPACE) || IsKeyDown(KEY_E);
-    input.down = IsKeyDown(KEY_Q);
+    input.jump = IsKeyDown(KEY_SPACE);
     input.sprint = IsKeyDown(KEY_LEFT_SHIFT);
     return input;
 }
 
-[[nodiscard]] ChunkCoord focus_chunk(const FreeCamera& camera) {
-    const Vec3 pos = camera.position();
+[[nodiscard]] ChunkCoord focus_chunk(const Player& player) {
+    const Vec3 pos = player.position();
     return ChunkCoord{cubestead::game::world_to_chunk_coord(static_cast<int>(pos.x)),
                       cubestead::game::world_to_chunk_coord(static_cast<int>(pos.z))};
 }
@@ -100,29 +102,60 @@ int main() {
     WorldGenParams params{};  // seed 1337, sea level 48 (PRD defaults)
     ChunkStreamer streamer(params, /*render_radius_chunks=*/4);
 
-    // Spawn above the origin, looking north over the incoming terrain.
+    // Spawn standing on the terrain near the origin, looking north.
     const WorldGenerator preview(params);
-    const float spawn_y =
-        static_cast<float>(preview.terrain_height(8, 8)) + 18.0f;
-    FreeCamera camera(Vec3{8.0f, spawn_y, 30.0f}, /*yaw=*/0.0f, /*pitch=*/-28.0f);
+    const float spawn_feet_y =
+        static_cast<float>(preview.terrain_height(8, 8) + 1) + 0.5f;
+    Player player(Vec3{8.5f, spawn_feet_y, 8.5f}, /*yaw=*/0.0f, /*pitch=*/-15.0f);
     FpsCounter fps;
+
+    // Prime the spawn neighbourhood synchronously so the first physics
+    // steps have ground underfoot instead of falling through unloaded
+    // chunks. Streamer jobs for these coords later regenerate identical
+    // block data (same seed) and supply the meshes.
+    {
+        const ChunkCoord spawn_focus = focus_chunk(player);
+        for (int dz = -1; dz <= 1; ++dz) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                streamer.world().ensure_chunk(
+                    ChunkCoord{spawn_focus.x + dx, spawn_focus.z + dz});
+            }
+        }
+    }
 
     const std::size_t wanted_chunks =
         static_cast<std::size_t>((2 * streamer.render_radius() + 1) *
                                  (2 * streamer.render_radius() + 1));
 
+    float physics_accumulator = 0.0f;
+
     while (!window.should_close()) {
         const float delta = std::min(GetFrameTime(), kMaxDeltaSeconds);
 
         const Vector2 mouse = GetMouseDelta();
-        camera.add_rotation(mouse.x * kMouseSensitivity,
+        player.add_rotation(mouse.x * kMouseSensitivity,
                             -mouse.y * kMouseSensitivity);
-        camera.update(read_input(), delta);
+
+        // Fixed-step physics: advance the simulation in 1/60 s steps
+        // regardless of render framerate (capped per frame; excess time is
+        // dropped rather than spiralling after a hitch).
+        const PlayerInput input = read_input();
+        physics_accumulator += delta;
+        int steps = 0;
+        while (physics_accumulator >= Player::kFixedStep &&
+               steps < kMaxPhysicsStepsPerFrame) {
+            player.step(Player::kFixedStep, input, streamer.world());
+            physics_accumulator -= Player::kFixedStep;
+            ++steps;
+        }
+        if (steps == kMaxPhysicsStepsPerFrame) {
+            physics_accumulator = 0.0f;
+        }
         fps.add_frame(delta);
 
-        // Stream chunks around the camera: submit missing work, free the
+        // Stream chunks around the player: submit missing work, free the
         // GPU meshes of evicted chunks, upload whatever workers finished.
-        cubestead::game::StreamerUpdate streamed = streamer.update(focus_chunk(camera));
+        cubestead::game::StreamerUpdate streamed = streamer.update(focus_chunk(player));
         for (const ChunkCoord coord : streamed.unloaded) {
             renderer.remove_chunk(coord);
         }
@@ -133,24 +166,32 @@ int main() {
         const float aspect = static_cast<float>(window.width()) /
                              static_cast<float>(window.height());
         const Frustum frustum = Frustum::from_camera(
-            camera.position(), camera.forward(), camera.right(), camera.up(),
-            camera.fov_degrees(), aspect, /*near_plane=*/0.5f, /*far_plane=*/220.0f);
+            player.eye_position(), player.forward(), player.right(), player.up(),
+            player.fov_degrees(), aspect, /*near_plane=*/0.1f, /*far_plane=*/220.0f);
 
         window.begin_frame(kSkyColor);
-        BeginMode3D(to_raylib_camera(camera));
+        BeginMode3D(to_raylib_camera(player));
         renderer.draw(frustum);
         EndMode3D();
 
+        const Vec3 pos = player.position();
+        const Vec3 vel = player.velocity();
+        const float speed =
+            std::sqrt(vel.x * vel.x + vel.y * vel.y + vel.z * vel.z);
         char stats_text[160];
         std::snprintf(stats_text, sizeof(stats_text),
                       "Chunks %zu/%zu drawn %zu, faces %zu, loading %zu",
                       renderer.chunk_count(), wanted_chunks,
                       renderer.last_drawn_count(), renderer.total_faces(),
                       streamer.inflight_count());
+        char player_text[160];
+        std::snprintf(player_text, sizeof(player_text),
+                      "Pos %.1f %.1f %.1f  %s  speed %.1f", pos.x, pos.y, pos.z,
+                      player.on_ground() ? "grounded" : "airborne", speed);
         DrawText(fps.format().c_str(), 12, 12, 20, kTextColor);
         DrawText(stats_text, 12, 36, 16, kTextColor);
-        DrawText("Cubestead (M2) seed 1337 - WASD move, Space/E up, Q down, "
-                 "Shift boost, Esc quit",
+        DrawText(player_text, 12, 60, 16, kTextColor);
+        DrawText("Cubestead (M3) - WASD walk, Space jump, Shift sprint, Esc quit",
                  12, window.height() - 28, 16, kTextColor);
         window.end_frame();
     }
