@@ -1,5 +1,6 @@
 #include "day_cycle.hpp"
 
+#include <algorithm>
 #include <cmath>
 
 namespace cubestead::engine {
@@ -70,6 +71,41 @@ SkyColor DayCycle::sun_tint() const noexcept {
     const float warmth = clamp01(1.0f - std::fabs(e + 0.05f) / 0.30f);
     tint = lerp_color(tint, warm, warmth * (1.0f - d) * 0.8f);
     return tint;
+}
+
+Vec3 DayCycle::sun_direction() const noexcept {
+    const float theta = phase * 2.0f * kPi;
+    // Slight southern tilt so noon/sunrise are never perfectly axial.
+    return normalized(Vec3{std::cos(theta), std::sin(theta), 0.25f});
+}
+
+Vec3 DayCycle::moon_direction() const noexcept {
+    const Vec3 sun = sun_direction();
+    return Vec3{-sun.x, -sun.y, -sun.z};
+}
+
+std::vector<Vec3> star_directions(std::size_t count, std::uint32_t seed) {
+    std::vector<Vec3> stars;
+    stars.reserve(count);
+    constexpr float kGoldenAngle = 2.39996323f;
+    const auto hash01 = [seed](std::size_t i, std::uint32_t salt) noexcept {
+        std::uint32_t h = seed ^ (salt * 0x9E3779B9u) ^
+                          (static_cast<std::uint32_t>(i) * 0x85EBCA6Bu);
+        h ^= h >> 16u;
+        h *= 0x7FEB352Du;
+        h ^= h >> 15u;
+        return static_cast<float>(h >> 8u) * (1.0f / 16777216.0f);
+    };
+    for (std::size_t i = 0; i < count; ++i) {
+        const float y = 1.0f - (static_cast<float>(i) + 0.5f) *
+                                   (2.0f / static_cast<float>(count));
+        const float radius = std::sqrt(std::max(0.0f, 1.0f - y * y));
+        const float phi = static_cast<float>(i) * kGoldenAngle +
+                          (hash01(i, 1u) - 0.5f) * 0.35f;
+        stars.push_back(
+            normalized(Vec3{radius * std::cos(phi), y, radius * std::sin(phi)}));
+    }
+    return stars;
 }
 
 int DayCycle::hour_of_day() const noexcept {

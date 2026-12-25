@@ -1036,3 +1036,68 @@ TEST_CASE("Landing dust spawns a flat puff scaled by strength (P2 feel)") {
     gentle.spawn_landing_dust(Vec3{}, BlockType::Dirt, 0.0f);
     CHECK(gentle.alive_count() == 6u);
 }
+
+TEST_CASE("Sun and moon directions track the phase (P2 sky bodies)") {
+    DayCycle cycle;
+
+    cycle.phase = 0.0f;  // sunrise: east horizon
+    Vec3 sun = cycle.sun_direction();
+    CHECK(sun.x > 0.9f);
+    CHECK(is_near(sun.y, 0.0f, 0.01f));
+
+    cycle.phase = 0.25f;  // noon: overhead (with the southern tilt)
+    sun = cycle.sun_direction();
+    CHECK(sun.y > 0.95f);
+    CHECK(std::fabs(sun.x) < 0.05f);
+
+    cycle.phase = 0.5f;  // sunset: west horizon
+    sun = cycle.sun_direction();
+    CHECK(sun.x < -0.9f);
+    CHECK(is_near(sun.y, 0.0f, 0.01f));
+
+    cycle.phase = 0.75f;  // midnight: below
+    sun = cycle.sun_direction();
+    CHECK(sun.y < -0.95f);
+
+    // Unit length and exactly opposite the moon at every phase.
+    for (const float phase : {0.1f, 0.3f, 0.62f, 0.9f}) {
+        cycle.phase = phase;
+        CHECK(is_near(length(cycle.sun_direction()), 1.0f, 0.001f));
+        CHECK(is_near(length(cycle.moon_direction()), 1.0f, 0.001f));
+        CHECK(is_near(dot(cycle.sun_direction(), cycle.moon_direction()),
+                      -1.0f, 0.001f));
+        // The vertical component agrees in sign with sun_elevation().
+        const bool elev_up = cycle.sun_elevation() > 0.05f;
+        const bool elev_down = cycle.sun_elevation() < -0.05f;
+        if (elev_up) {
+            CHECK(cycle.sun_direction().y > 0.0f);
+        }
+        if (elev_down) {
+            CHECK(cycle.sun_direction().y < 0.0f);
+        }
+    }
+}
+
+TEST_CASE("Star field is unit, deterministic, and seed-varied (P2 sky bodies)") {
+    const std::vector<Vec3> stars = star_directions(700, 20240);
+    REQUIRE(stars.size() == 700u);
+    for (const Vec3& star : stars) {
+        CHECK(is_near(length(star), 1.0f, 0.001f));
+    }
+
+    const std::vector<Vec3> again = star_directions(700, 20240);
+    CHECK(again.front().x == stars.front().x);
+    CHECK(again.back().z == stars.back().z);
+
+    const std::vector<Vec3> other = star_directions(700, 7);
+    int differing = 0;
+    for (std::size_t i = 0; i < stars.size(); ++i) {
+        if (dot(other[i], stars[i]) < 0.999f) {
+            ++differing;
+        }
+    }
+    CHECK(differing > 100);  // the seed visibly reshuffles the field
+
+    CHECK(star_directions(0, 1).empty());
+    CHECK(star_directions(1, 1).size() == 1u);
+}
