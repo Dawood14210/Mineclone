@@ -78,6 +78,7 @@ add_library(cubestead_game STATIC
     game/chunk_mesher.cpp
     game/chunk_snapshot.cpp
     game/chunk_streamer.cpp
+    game/player.cpp
     game/sample_chunk.cpp
     game/world.cpp
     game/worldgen.cpp)
@@ -145,7 +146,8 @@ if(BUILD_TESTING)
     add_executable(cubestead_tests
         tests/m0_tests.cpp
         tests/m1_tests.cpp
-        tests/m2_tests.cpp)
+        tests/m2_tests.cpp
+        tests/m3_tests.cpp)
     target_link_libraries(cubestead_tests PRIVATE
         cubestead::engine cubestead::game doctest::doctest)
     cubestead_apply_warnings(cubestead_tests)
