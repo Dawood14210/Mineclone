@@ -22,7 +22,10 @@ while glowstone pools brighten their surroundings. Movement is interpolated betw
 so the view glides smoothly at any refresh rate. Transparent blocks (water, glass, leaves)
 are sorted face-by-face back-to-front, so overlapping translucency blends correctly. Blocky clouds drift across the sky far overhead
 (purely decorative; they take the day/night tint like everything else). Breaking and placing blocks kicks up a burst of coloured debris
-specks in the block's own colours.
+specks in the block's own colours. Diving underwater brings murk (short sight range into deep
+blue) and a breath meter — 10 bubbles over the hotbar drain while your eyes are under;
+holding your breath past empty costs health (hearts appear when hurt), and drowning
+respawns you on the surface above where you went down.
 Chunks (16 × 128 × 16) generate and mesh on worker threads around you, upload on the main thread,
 and unload out of radius so memory stays bounded. The player is a 0.6 × 1.8 × 0.6 box with gravity,
 jumping, and sprinting, collided against the voxel grid at a fixed 60 Hz physics step — including

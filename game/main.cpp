@@ -143,6 +143,17 @@ enum class PauseAction { None, Resume, Save, SaveAndTitle };
                  static_cast<unsigned char>(std::lround(color.b * 255.0f)), 255};
 }
 
+// Clear colour when the camera is underwater: the day sky blended 80%
+// toward deep lake blue. (raylib 6.0 exposes no fog API; the murk comes
+// from this clear colour + the short underwater far plane + an overlay.)
+[[nodiscard]] SkyColor underwater_sky(const SkyColor& sky) noexcept {
+    const SkyColor deep{0.05f, 0.19f, 0.38f};
+    const float mix = 0.8f;
+    return SkyColor{sky.r + (deep.r - sky.r) * mix,
+                    sky.g + (deep.g - sky.g) * mix,
+                    sky.b + (deep.b - sky.b) * mix};
+}
+
 [[nodiscard]] PlayerInput read_input() {
     PlayerInput input{};
     input.forward = IsKeyDown(KEY_W);
@@ -716,6 +727,26 @@ int main() {
     std::string feedback_text;
     bool quit = false;
 
+    // Drowning respawn: back on the surface above the death spot, grounded.
+    const auto respawn_player = [&session, &feedback_text]() {
+        const Vec3 pos = session->player.position();
+        const cubestead::game::World& world = session->streamer.world();
+        const int bx = static_cast<int>(std::floor(pos.x));
+        const int bz = static_cast<int>(std::floor(pos.z));
+        float feet_y = static_cast<float>(cubestead::game::kChunkHeight - 1);
+        for (int y = cubestead::game::kChunkHeight - 1; y >= 0; --y) {
+            if (cubestead::game::block_props(
+                    world.block_at_world(bx, y, bz))
+                    .solid) {
+                feet_y = static_cast<float>(y + 1);
+                break;
+            }
+        }
+        session->player.set_flying(false);
+        session->player.respawn_at(Vec3{pos.x, feet_y, pos.z});
+        feedback_text = "You drowned - back on dry land.";
+    };
+
     const auto service_streamer = [&session]() {
         cubestead::game::StreamerUpdate streamed =
             session->streamer.update(focus_chunk(session->player));
@@ -811,6 +842,9 @@ int main() {
                     render_alpha = 1.0f;  // backlog dropped: show latest
                 } else {
                     render_alpha = physics_accumulator / Player::kFixedStep;
+                }
+                if (session->player.dead()) {
+                    respawn_player();
                 }
 
                 session->day_cycle.advance(delta);  // the sun marches on
@@ -910,14 +944,19 @@ int main() {
                              static_cast<float>(window.height());
         const Player::RenderPose pose =
             session->player.render_pose(render_alpha);
+        // Underwater murk: a short far plane clips distant chunks into
+        // the blue clear colour below (see underwater_sky).
+        const bool submerged = session->player.eye_submerged();
         const Frustum frustum = Frustum::from_camera(
             pose.eye, pose.forward, pose.right, pose.up,
             session->player.fov_degrees(), aspect, /*near_plane=*/0.1f,
-            /*far_plane=*/220.0f);
+            /*far_plane=*/submerged ? 16.0f : 220.0f);
 
         session->renderer.set_tint(
             to_raylib_color(session->day_cycle.sun_tint()));
-        window.begin_frame(to_raylib_color(session->day_cycle.sky_color()));
+        const SkyColor sky = session->day_cycle.sky_color();
+        window.begin_frame(submerged ? to_raylib_color(underwater_sky(sky))
+                                     : to_raylib_color(sky));
         BeginMode3D(to_raylib_camera(pose, session->player.fov_degrees()));
         session->renderer.draw(frustum, pose.eye, pose.forward);
         if (current_target && current_target->hit) {
@@ -932,6 +971,11 @@ int main() {
         draw_particles(session->particles, pose.right, pose.up,
                        to_raylib_color(session->day_cycle.sun_tint()));
         EndMode3D();
+        if (submerged) {
+            // Murk overlay dims the clipped-distance view into fog.
+            DrawRectangle(0, 0, window.width(), window.height(),
+                          Color{8, 36, 84, 92});
+        }
 
         if (state == AppState::Playing && !inventory_open) {
             const Vec3 pos = session->player.position();
@@ -1014,6 +1058,58 @@ int main() {
                     const int label_width = MeasureText(slot_label, 10);
                     DrawText(slot_label, slot_x + (kSlotSize - label_width) / 2,
                              hotbar_y + kSlotSize / 2 - 5, 10, kTextColor);
+                }
+
+                // Breath bubbles (10 pips) while air is below full; health
+                // hearts appear once drowning damage has bitten.
+                if (session->player.eye_submerged() ||
+                    session->player.air_fraction() < 1.0f) {
+                    const int bubbles = 10;
+                    const float fraction = session->player.air_fraction();
+                    const int bubble_y = hotbar_y - 46;
+                    int bubble_x =
+                        (window.width() - (bubbles * 22 - 6)) / 2;
+                    for (int i = 0; i < bubbles; ++i) {
+                        const bool filled =
+                            fraction > (static_cast<float>(i) + 0.5f) /
+                                           static_cast<float>(bubbles);
+                        const Color fill =
+                            filled ? Color{140, 210, 255, 255}
+                                   : Color{20, 30, 45, 160};
+                        DrawCircle(bubble_x + 8, bubble_y + 8, 7.0f, fill);
+                        DrawCircleLines(bubble_x + 8, bubble_y + 8, 7.0f,
+                                        Color{220, 240, 255, 255});
+                        bubble_x += 22;
+                    }
+                }
+                if (session->player.health() < Player::kMaxHealth) {
+                    const int hearts = 10;  // 2 hp per heart
+                    const float hp = session->player.health();
+                    const int hearts_y = hotbar_y - 74;
+                    int heart_x =
+                        (window.width() - (hearts * 22 - 6)) / 2;
+                    constexpr int kPx = 2;
+                    const char* const rows[6] = {" XX XX ", "XXXXXXX",
+                                                 "XXXXXXX", " XXXXX ",
+                                                 "  XXX  ", "   X   "};
+                    for (int i = 0; i < hearts; ++i) {
+                        const float heart_hp = std::clamp(
+                            hp - static_cast<float>(i) * 2.0f, 0.0f, 2.0f);
+                        const Color fill =
+                            heart_hp >= 2.0f ? Color{230, 60, 60, 255}
+                            : heart_hp >= 1.0f ? Color{200, 90, 80, 255}
+                                               : Color{60, 25, 25, 255};
+                        for (int r = 0; r < 6; ++r) {
+                            for (int c = 0; c < 7; ++c) {
+                                if (rows[r][c] == 'X') {
+                                    DrawRectangle(heart_x + c * kPx,
+                                                  hearts_y + r * kPx, kPx, kPx,
+                                                  fill);
+                                }
+                            }
+                        }
+                        heart_x += 22;
+                    }
                 }
             }
 
