@@ -1,19 +1,24 @@
-// Cubestead - M0 entry point.
+// Cubestead - M1 entry point.
 //
-// Opens a window titled "Cubestead", flies a free camera around a debug
-// grid + cube, and shows an FPS counter. Chunk/world rendering arrives in M1;
-// this file's job for now is to prove the engine layer and the two-command
-// build (cmake -B build && cmake --build build) work end to end.
+// Opens a window titled "Cubestead" and flies a free camera around the M1
+// demo chunk: one 16 x 128 x 16 chunk of blocks drawn as a textured,
+// face-culled mesh (stepped grass terrain, pond, dock, tree, hut). The
+// texture is the procedural placeholder atlas generated at runtime; real
+// art arrives in P1. Seeded terrain streaming replaces the demo chunk in M2.
 //
 // Controls: mouse look, W/A/S/D move, Space/E up, Q down, Left Shift boost,
 // Esc (or the window close button) quits.
 
 #include <algorithm>
+#include <cstdio>
 
 #include <raylib.h>
 
+#include "chunk.hpp"
+#include "chunk_renderer.hpp"
 #include "fps_counter.hpp"
 #include "free_camera.hpp"
+#include "sample_chunk.hpp"
 #include "vec3.hpp"
 #include "window.hpp"
 
@@ -25,12 +30,13 @@ using cubestead::engine::FpsCounter;
 using cubestead::engine::Vec3;
 using cubestead::engine::Window;
 using cubestead::engine::WindowConfig;
+using cubestead::game::Chunk;
+using cubestead::game::ChunkRenderer;
 
 constexpr float kMouseSensitivity = 0.15f;  // degrees per pixel of mouse movement
 constexpr float kMaxDeltaSeconds = 0.1f;    // ignore huge hitches (e.g. dragging)
-// A sky-blue clear colour and a warm orange debug cube, as literal RGBA.
+// A sky-blue clear colour and off-white HUD text, as literal RGBA.
 constexpr Color kSkyColor{102, 191, 255, 255};
-constexpr Color kCubeColor{235, 120, 40, 255};
 constexpr Color kTextColor{245, 245, 245, 255};
 
 // Converts our platform-independent camera to raylib's Camera3D.
@@ -70,8 +76,21 @@ int main() {
     config.capture_cursor = true;
     Window window(config);
 
-    FreeCamera camera(Vec3{0.0f, 2.0f, 6.0f}, /*yaw=*/0.0f, /*pitch=*/-10.0f);
+    // The world: one demo chunk at the origin, meshed and uploaded to the
+    // GPU here on the main thread (RAII: unloaded when it goes out of scope).
+    const Chunk demo_chunk = cubestead::game::make_demo_chunk();
+    const ChunkRenderer chunk_renderer(demo_chunk);
+
+    // Start south-east of and above the chunk, looking north-west at its
+    // centre (yaw -45, pitched down ~23 degrees).
+    FreeCamera camera(Vec3{27.0f, 77.0f, 27.0f}, /*yaw=*/-45.0f, /*pitch=*/-23.0f);
     FpsCounter fps;
+
+    char stats_text[128];
+    std::snprintf(stats_text, sizeof(stats_text),
+                  "Chunk (0,0): %zu faces, %zu vertices, %zu sub-meshes",
+                  chunk_renderer.face_count(), chunk_renderer.vertex_count(),
+                  chunk_renderer.submesh_count());
 
     while (!window.should_close()) {
         const float delta = std::min(GetFrameTime(), kMaxDeltaSeconds);
@@ -84,15 +103,15 @@ int main() {
 
         window.begin_frame(kSkyColor);
         BeginMode3D(to_raylib_camera(camera));
-        DrawGrid(20, 1.0f);
-        DrawCube(Vector3{0.0f, 0.5f, 0.0f}, 1.0f, 1.0f, 1.0f, kCubeColor);
+        chunk_renderer.draw();
         EndMode3D();
 
         DrawText(fps.format().c_str(), 12, 12, 20, kTextColor);
-        DrawText("Cubestead (M0) - WASD move, Space/E up, Q down, Shift boost, "
+        DrawText(stats_text, 12, 36, 16, kTextColor);
+        DrawText("Cubestead (M1) - WASD move, Space/E up, Q down, Shift boost, "
                  "Esc quit",
                  12, window.height() - 28, 16, kTextColor);
         window.end_frame();
     }
     return 0;
-}  // ~Window() closes the raylib window here (RAII).
+}  // ~ChunkRenderer() and ~Window() unload GPU resources here (RAII).

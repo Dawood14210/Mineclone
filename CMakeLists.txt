@@ -80,9 +80,11 @@ if(CUBESTEAD_BUILD_APP)
     target_sources(cubestead_engine PRIVATE engine/window.cpp)
     target_link_libraries(cubestead_engine PUBLIC raylib)
 
-    add_executable(cubestead_app game/main.cpp)
+    add_executable(cubestead_app
+        game/main.cpp
+        game/chunk_renderer.cpp)
     set_target_properties(cubestead_app PROPERTIES OUTPUT_NAME "Cubestead")
-    target_link_libraries(cubestead_app PRIVATE cubestead::engine)
+    target_link_libraries(cubestead_app PRIVATE cubestead::engine cubestead::game)
     cubestead_apply_warnings(cubestead_app)
 endif()
 
