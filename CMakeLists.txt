@@ -155,7 +155,8 @@ if(BUILD_TESTING)
         tests/m3_tests.cpp
     tests/m4_tests.cpp
     tests/m5_tests.cpp
-    tests/m6_tests.cpp)
+    tests/m6_tests.cpp
+    tests/p2_tests.cpp)
     target_link_libraries(cubestead_tests PRIVATE
         cubestead::engine cubestead::game doctest::doctest)
     cubestead_apply_warnings(cubestead_tests)

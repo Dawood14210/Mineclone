@@ -58,6 +58,15 @@ Player::Player(Vec3 feet_position, float yaw_degrees, float pitch_degrees)
       look_(Vec3{feet_position.x, feet_position.y + kEyeHeight, feet_position.z},
             yaw_degrees, pitch_degrees) {}
 
+void Player::set_flying(bool flying) noexcept {
+    if (flying == flying_) {
+        return;
+    }
+    flying_ = flying;
+    velocity_ = Vec3{};  // hover on enable; no leftover momentum on disable
+    on_ground_ = false;
+}
+
 void Player::set_position(Vec3 feet_position) noexcept {
     position_ = feet_position;
     velocity_ = Vec3{};
@@ -93,18 +102,27 @@ void Player::step(float dt, const PlayerInput& input, const World& world) {
     }
 
     const float speed =
-        input.sprint ? kWalkSpeed * kSprintMultiplier : kWalkSpeed;
+        flying_
+            ? (input.sprint ? kFlySpeed * kFlySprintMultiplier : kFlySpeed)
+            : (input.sprint ? kWalkSpeed * kSprintMultiplier : kWalkSpeed);
     velocity_.x = wish.x * speed;
     velocity_.z = wish.z * speed;
 
     // --- Vertical ---------------------------------------------------------
-    if (on_ground_ && input.jump) {
-        velocity_.y = kJumpVelocity;
-        on_ground_ = false;
-    }
-    velocity_.y -= kGravity * dt;
-    if (velocity_.y < -kTerminalVelocity) {
-        velocity_.y = -kTerminalVelocity;
+    if (flying_) {
+        // Creative flight: direct vertical velocity, no gravity or jump.
+        // The axis-separated collision below still applies, so flight
+        // respects floors, walls, and ceilings exactly like walking.
+        velocity_.y = (input.up ? speed : 0.0f) - (input.down ? speed : 0.0f);
+    } else {
+        if (on_ground_ && input.jump) {
+            velocity_.y = kJumpVelocity;
+            on_ground_ = false;
+        }
+        velocity_.y -= kGravity * dt;
+        if (velocity_.y < -kTerminalVelocity) {
+            velocity_.y = -kTerminalVelocity;
+        }
     }
     on_ground_ = false;  // re-earned below if the Y move lands on solid ground
 

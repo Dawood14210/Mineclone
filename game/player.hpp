@@ -31,6 +31,8 @@ struct PlayerInput {
     bool right = false;
     bool jump = false;
     bool sprint = false;
+    bool up = false;    // fly-mode ascent (ignored while walking)
+    bool down = false;  // fly-mode descent (ignored while walking)
 };
 
 class Player {
@@ -40,6 +42,8 @@ public:
     static constexpr float kEyeHeight = 1.62f;  // above the feet
     static constexpr float kWalkSpeed = 5.0f;   // blocks per second
     static constexpr float kSprintMultiplier = 1.8f;
+    static constexpr float kFlySpeed = 10.0f;          // creative flight
+    static constexpr float kFlySprintMultiplier = 2.0f;
     static constexpr float kGravity = 30.0f;    // blocks per second squared
     static constexpr float kJumpVelocity = 10.0f;  // ~1.67 block jump height
     static constexpr float kTerminalVelocity = 50.0f;
@@ -60,6 +64,13 @@ public:
     void set_fov_degrees(float fov_degrees) noexcept {
         look_.set_fov_degrees(fov_degrees);
     }
+
+    // Creative flight (P2): while on, gravity/jump are replaced by direct
+    // vertical velocity from PlayerInput::up/down (sprint boosts all axes).
+    // Collision still applies on every axis. Toggling zeroes velocity, so
+    // enabling flight hovers in place and disabling it starts a plain fall.
+    [[nodiscard]] bool flying() const noexcept { return flying_; }
+    void set_flying(bool flying) noexcept;
 
     void add_rotation(float delta_yaw_degrees, float delta_pitch_degrees) noexcept {
         look_.add_rotation(delta_yaw_degrees, delta_pitch_degrees);
@@ -94,6 +105,7 @@ private:
     engine::Vec3 velocity_{};
     engine::FreeCamera look_;
     bool on_ground_ = false;
+    bool flying_ = false;
 };
 
 }  // namespace cubestead::game
