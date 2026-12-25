@@ -244,6 +244,7 @@ struct Session {
     float cloud_drift_cells = 0.0f;  // cloud pattern offset (P2 extra)
     cubestead::game::ParticleSystem particles;  // debris bursts (P2 extra)
     cubestead::game::AmbientDirector ambient;   // soundscape (P2 extra)
+    std::vector<cubestead::engine::Vec3> stars;  // night sky (P2 extra)
     int seed = 1337;
     std::string world_name = "My World";
     bool unsaved_edits = false;
@@ -254,6 +255,8 @@ Session::Session(int seed_value, const std::optional<SaveData>& load_data,
     : streamer(make_params(seed_value), settings.render_radius),
       player(make_player(seed_value, load_data)),
       seed(seed_value) {
+    stars = cubestead::engine::star_directions(
+        700, static_cast<std::uint32_t>(seed_value));
     if (load_data) {
         world_name = load_data->world_name;
         streamer.set_edited_chunks(load_data->edited_chunks);
@@ -620,6 +623,96 @@ namespace {
 // Block debris particles (P2 extra): camera-facing quads (billboards)
 // on the render pose's right/up axes, day/night tint folded into the
 // baked colours, alpha fading with each particle's remaining life.
+// Sun, moon, and stars (P2 extra): billboard quads on the celestial
+// sphere around the eye, faded by sun elevation/daylight. Depth test
+// stays on (terrain occludes the horizon skyline), depth write off,
+// drawn before clouds so they drift over the sun. The sun disc takes
+// the day/night tint (warm at the horizon); the moon is self-lit pale;
+// stars twinkle gently. Call between BeginMode3D/EndMode3D.
+void draw_sky_bodies(const cubestead::engine::Vec3& eye,
+                     const cubestead::engine::Vec3& right,
+                     const cubestead::engine::Vec3& up,
+                     const std::vector<cubestead::engine::Vec3>& stars,
+                     const cubestead::engine::DayCycle& cycle,
+                     const Color& tint, float time_seconds) {
+    const float elevation = cycle.sun_elevation();
+    const float sun_alpha =
+        std::clamp((elevation + 0.08f) / 0.25f, 0.0f, 1.0f);
+    const float moon_alpha =
+        std::clamp((-elevation + 0.08f) / 0.25f, 0.0f, 1.0f) * 0.9f;
+    const float star_alpha =
+        std::clamp(1.0f - cycle.daylight() * 1.6f, 0.0f, 1.0f);
+    if (sun_alpha <= 0.0f && moon_alpha <= 0.0f && star_alpha <= 0.0f) {
+        return;
+    }
+
+    const auto mul = [](unsigned char a, unsigned char b) {
+        return static_cast<unsigned char>(
+            (static_cast<unsigned>(a) * static_cast<unsigned>(b)) / 255u);
+    };
+    const auto quad = [&](const cubestead::engine::Vec3& centre, float half,
+                          unsigned char r, unsigned char g, unsigned char b,
+                          unsigned char a) {
+        const cubestead::engine::Vec3 bl = centre - right * half - up * half;
+        const cubestead::engine::Vec3 br = centre + right * half - up * half;
+        const cubestead::engine::Vec3 tr = centre + right * half + up * half;
+        const cubestead::engine::Vec3 tl = centre - right * half + up * half;
+        rlColor4ub(r, g, b, a);
+        rlVertex3f(bl.x, bl.y, bl.z);
+        rlVertex3f(br.x, br.y, br.z);
+        rlVertex3f(tr.x, tr.y, tr.z);
+        rlVertex3f(bl.x, bl.y, bl.z);
+        rlVertex3f(tr.x, tr.y, tr.z);
+        rlVertex3f(tl.x, tl.y, tl.z);
+    };
+
+    BeginBlendMode(BLEND_ALPHA);
+    rlDisableDepthMask();
+    rlSetTexture(0);
+    rlBegin(RL_TRIANGLES);
+    if (sun_alpha > 0.0f) {
+        const cubestead::engine::Vec3 centre =
+            eye + cycle.sun_direction() * 190.0f;
+        const unsigned char disc_a =
+            static_cast<unsigned char>(sun_alpha * 255.0f);
+        // Wide faint halo under the bright disc.
+        quad(centre, 21.0f, mul(255, tint.r), mul(214, tint.g),
+             mul(140, tint.b),
+             static_cast<unsigned char>(static_cast<float>(disc_a) * 0.16f));
+        quad(centre, 11.0f, mul(255, tint.r), mul(244, tint.g),
+             mul(214, tint.b), disc_a);
+    }
+    if (moon_alpha > 0.0f) {
+        const cubestead::engine::Vec3 centre =
+            eye + cycle.moon_direction() * 190.0f;
+        quad(centre, 6.0f, 222, 230, 244,
+             static_cast<unsigned char>(moon_alpha * 255.0f));
+    }
+    if (star_alpha > 0.0f) {
+        for (std::size_t i = 0; i < stars.size(); ++i) {
+            const cubestead::engine::Vec3& dir = stars[i];
+            if (dir.y < 0.03f) {
+                continue;  // below the horizon: terrain/void would show it
+            }
+            std::uint32_t h =
+                static_cast<std::uint32_t>(i + 1u) * 2654435761u;
+            h ^= h >> 13u;
+            h *= 1274126177u;
+            h ^= h >> 16u;
+            const float twinkle =
+                0.55f + 0.45f * std::sin(time_seconds *
+                                             (1.2f + static_cast<float>(h % 1000u) / 500.0f) +
+                                         static_cast<float>(h % 6283u) / 100.0f);
+            const float half = 0.55f + static_cast<float>(h % 100u) / 130.0f;
+            quad(eye + dir * 195.0f, half, 232, 238, 255,
+                 static_cast<unsigned char>(255.0f * star_alpha * twinkle));
+        }
+    }
+    rlEnd();
+    rlEnableDepthMask();
+    EndBlendMode();
+}
+
 void draw_particles(const cubestead::game::ParticleSystem& system,
                     const cubestead::engine::Vec3& right,
                     const cubestead::engine::Vec3& up, const Color& tint) {
@@ -1022,6 +1115,12 @@ int main() {
                                   static_cast<float>(current_target->block_y) + 0.5f,
                                   static_cast<float>(current_target->block_z) + 0.5f},
                           1.002f, 1.002f, 1.002f, Color{25, 25, 25, 255});
+        }
+        if (!submerged) {
+            draw_sky_bodies(pose.eye, pose.right, pose.up, session->stars,
+                            session->day_cycle,
+                            to_raylib_color(session->day_cycle.sun_tint()),
+                            static_cast<float>(GetTime()));
         }
         draw_cloud_layer(static_cast<std::uint32_t>(session->seed),
                          session->cloud_drift_cells, pose.eye,

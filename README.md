@@ -28,7 +28,8 @@ holding your breath past empty costs health (hearts appear when hurt), and drown
 respawns you on the surface above where you went down. A procedural soundscape fills the air: wind that rises with
 altitude and speed, water lapping when you wade or dive, and random birdsong by day
 (all muffled underwater). Sprinting widens the view a touch, and hard landings dip the
-camera, kick up dust, and thud — falls past ~3 blocks hurt, so watch the drop.
+camera, kick up dust, and thud — falls past ~3 blocks hurt, so watch the drop. The sky itself comes alive: a sun (warm disc with a halo) arcs from dawn
+to dusk, the moon rides opposite it, and the seeded star field fades in after dark.
 Chunks (16 × 128 × 16) generate and mesh on worker threads around you, upload on the main thread,
 and unload out of radius so memory stays bounded. The player is a 0.6 × 1.8 × 0.6 box with gravity,
 jumping, and sprinting, collided against the voxel grid at a fixed 60 Hz physics step — including
@@ -117,7 +118,7 @@ with unsaved edits. (The old free-fly camera is retired.)
   (yaw/pitch free-fly camera), `fps_counter` (smoothed FPS for the HUD), `vec3` (small vector maths),
   `job_system` (thread pool with futures), `frustum` (camera frustum planes for culling), and
   `voxel_raycast` (DDA grid traversal for targeting blocks), and `day_cycle` (sun phase to
-  sky colour/light tint maths for the day-night cycle).
+  sky colour/light tint maths for the day-night cycle, sun/moon direction, and the deterministic star field).
 - `game/` — Cubestead itself, built as the platform-independent `cubestead_game` library plus the
   app-only raylib glue: `block` (block types/properties), `chunk` (16 × 128 × 16 block storage and
   world/chunk coordinate conversion), `atlas` (procedural 128 × 128 placeholder atlas: twelve
