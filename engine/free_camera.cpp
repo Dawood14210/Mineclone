@@ -68,6 +68,11 @@ Vec3 FreeCamera::right() const noexcept {
     return normalized(cross(forward(), Vec3{0.0f, 1.0f, 0.0f}));
 }
 
+Vec3 FreeCamera::up() const noexcept {
+    // right x forward: perpendicular to both, tilting with pitch.
+    return normalized(cross(right(), forward()));
+}
+
 void FreeCamera::update(const FreeCameraInput& input, float delta_seconds) noexcept {
     if (!(delta_seconds > 0.0f) || !std::isfinite(delta_seconds)) {
         return;

@@ -36,15 +36,39 @@ endfunction()
 # -----------------------------------------------------------------------------
 # Engine library (platform independent; window.cpp is added only for the app)
 # -----------------------------------------------------------------------------
+find_package(Threads REQUIRED)
+
 add_library(cubestead_engine STATIC
     engine/free_camera.cpp
-    engine/fps_counter.cpp)
+    engine/fps_counter.cpp
+    engine/frustum.cpp
+    engine/job_system.cpp)
 add_library(cubestead::engine ALIAS cubestead_engine)
 
 target_include_directories(cubestead_engine PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/engine")
 target_compile_features(cubestead_engine PUBLIC cxx_std_20)
+target_link_libraries(cubestead_engine PUBLIC Threads::Threads)
 cubestead_apply_warnings(cubestead_engine)
+
+# -----------------------------------------------------------------------------
+# FastNoiseLite (single-header noise library, MIT - Jordan Peck / Auburn
+# workspace; pinned to match the copy the heightmap tuning was done against)
+# -----------------------------------------------------------------------------
+include(FetchContent)
+if(POLICY CMP0169)
+    cmake_policy(SET CMP0169 OLD)
+endif()
+FetchContent_Declare(fastnoiselite
+    GIT_REPOSITORY https://github.com/Auburn/FastNoiseLite.git
+    GIT_TAG v1.1.1
+    GIT_SHALLOW TRUE)
+FetchContent_Populate(fastnoiselite)
+
+add_library(fastnoise_lite INTERFACE)
+target_include_directories(fastnoise_lite INTERFACE
+    "${fastnoiselite_SOURCE_DIR}/Cpp")
+target_compile_features(fastnoise_lite INTERFACE cxx_std_20)
 
 # -----------------------------------------------------------------------------
 # Game library (platform independent: blocks, chunks, atlas, mesher)
@@ -52,12 +76,18 @@ cubestead_apply_warnings(cubestead_engine)
 add_library(cubestead_game STATIC
     game/atlas.cpp
     game/chunk_mesher.cpp
-    game/sample_chunk.cpp)
+    game/chunk_snapshot.cpp
+    game/chunk_streamer.cpp
+    game/player.cpp
+    game/sample_chunk.cpp
+    game/world.cpp
+    game/worldgen.cpp)
 add_library(cubestead::game ALIAS cubestead_game)
 
 target_include_directories(cubestead_game PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/game")
 target_compile_features(cubestead_game PUBLIC cxx_std_20)
+target_link_libraries(cubestead_game PUBLIC cubestead::engine fastnoise_lite)
 cubestead_apply_warnings(cubestead_game)
 
 # -----------------------------------------------------------------------------
@@ -82,7 +112,7 @@ if(CUBESTEAD_BUILD_APP)
 
     add_executable(cubestead_app
         game/main.cpp
-        game/chunk_renderer.cpp)
+        game/world_renderer.cpp)
     set_target_properties(cubestead_app PROPERTIES OUTPUT_NAME "Cubestead")
     target_link_libraries(cubestead_app PRIVATE cubestead::engine cubestead::game)
     cubestead_apply_warnings(cubestead_app)
@@ -115,7 +145,9 @@ if(BUILD_TESTING)
 
     add_executable(cubestead_tests
         tests/m0_tests.cpp
-        tests/m1_tests.cpp)
+        tests/m1_tests.cpp
+        tests/m2_tests.cpp
+        tests/m3_tests.cpp)
     target_link_libraries(cubestead_tests PRIVATE
         cubestead::engine cubestead::game doctest::doctest)
     cubestead_apply_warnings(cubestead_tests)

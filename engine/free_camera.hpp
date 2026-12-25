@@ -47,6 +47,9 @@ public:
     // Unit vectors derived from yaw/pitch.
     [[nodiscard]] Vec3 forward() const noexcept;
     [[nodiscard]] Vec3 right() const noexcept;
+    // Camera-local up (perpendicular to forward/right). Tilts back when
+    // pitching, unlike the world up vector. Used for frustum construction.
+    [[nodiscard]] Vec3 up() const noexcept;
 
     // Moves by `input` for `delta_seconds`. Diagonal movement is normalized
     // so it is not faster than straight movement.

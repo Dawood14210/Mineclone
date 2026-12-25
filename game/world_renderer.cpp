@@ -1,10 +1,10 @@
-#include "chunk_renderer.hpp"
+#include "world_renderer.hpp"
 
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 
 #include "atlas.hpp"
-#include "chunk_mesher.hpp"
 
 namespace cubestead::game {
 namespace {
@@ -23,10 +23,13 @@ template <typename T>
     return copy;
 }
 
+inline constexpr float kChunkWorldHeight = static_cast<float>(kChunkHeight);
+
 }  // namespace
 
-ChunkRenderer::ChunkRenderer(const Chunk& chunk) {
-    // Atlas texture (procedural placeholder art, generated in CPU memory).
+WorldRenderer::WorldRenderer() {
+    // Shared atlas texture (procedural placeholder art, generated in CPU
+    // memory), uploaded once for all chunks.
     const AtlasPixels atlas = generate_placeholder_atlas();
     Image image{};
     image.data = const_cast<std::uint8_t*>(atlas.rgba.data());
@@ -40,13 +43,34 @@ ChunkRenderer::ChunkRenderer(const Chunk& chunk) {
 
     material_ = LoadMaterialDefault();
     SetMaterialTexture(&material_, MATERIAL_MAP_DIFFUSE, texture_);
+}
 
-    // Chunk geometry: pure CPU data from the mesher, uploaded here.
-    const ChunkMeshData data = build_chunk_mesh(chunk);
-    face_count_ = data.total_face_count();
-    vertex_count_ = data.total_vertex_count();
-    meshes_.reserve(data.submeshes.size());
+WorldRenderer::~WorldRenderer() {
+    for (const auto& entry : chunks_) {
+        for (const Mesh& mesh : entry.second.meshes) {
+            UnloadMesh(mesh);  // frees the CPU arrays and the GPU buffers
+        }
+    }
+    UnloadMaterial(material_);
+    UnloadTexture(texture_);
+}
 
+void WorldRenderer::upload_chunk(ChunkCoord coord, ChunkMeshData&& data) {
+    // Replace any previous upload for this coord.
+    if (chunks_.contains(coord)) {
+        (void)remove_chunk(coord);
+    }
+
+    GpuChunk gpu;
+    gpu.face_count = 0;  // counted per successfully uploaded sub-mesh below
+    const float origin_x = static_cast<float>(chunk_origin_coord(coord.x));
+    const float origin_z = static_cast<float>(chunk_origin_coord(coord.z));
+    gpu.bounds_min = engine::Vec3{origin_x, 0.0f, origin_z};
+    gpu.bounds_max =
+        engine::Vec3{origin_x + static_cast<float>(kChunkWidth), kChunkWorldHeight,
+                     origin_z + static_cast<float>(kChunkDepth)};
+
+    gpu.meshes.reserve(data.submeshes.size());
     for (const SubMeshData& submesh : data.submeshes) {
         Mesh mesh{};
         mesh.vertexCount = static_cast<int>(submesh.vertex_count());
@@ -63,19 +87,28 @@ ChunkRenderer::ChunkRenderer(const Chunk& chunk) {
             continue;
         }
         UploadMesh(&mesh, false);  // static geometry
-        meshes_.push_back(mesh);
+        gpu.face_count += submesh.face_count();
+        gpu.meshes.push_back(mesh);
     }
+
+    total_faces_ += gpu.face_count;
+    chunks_.emplace(coord, std::move(gpu));
 }
 
-ChunkRenderer::~ChunkRenderer() {
-    for (const Mesh& mesh : meshes_) {
-        UnloadMesh(mesh);  // frees the CPU arrays and the GPU buffers
+bool WorldRenderer::remove_chunk(ChunkCoord coord) {
+    const auto it = chunks_.find(coord);
+    if (it == chunks_.end()) {
+        return false;
     }
-    UnloadMaterial(material_);
-    UnloadTexture(texture_);
+    for (const Mesh& mesh : it->second.meshes) {
+        UnloadMesh(mesh);
+    }
+    total_faces_ -= it->second.face_count;
+    chunks_.erase(it);
+    return true;
 }
 
-void ChunkRenderer::draw() const {
+void WorldRenderer::draw(const engine::Frustum& frustum) const {
     // Identity transform (the positional layout raymath's MatrixIdentity()
     // returns). Spelled out to avoid including raymath.h, whose definition
     // bodies trigger -Wmissing-field-initializers noise under -Wextra.
@@ -83,8 +116,16 @@ void ChunkRenderer::draw() const {
                           0.0f, 1.0f, 0.0f, 0.0f,
                           0.0f, 0.0f, 1.0f, 0.0f,
                           0.0f, 0.0f, 0.0f, 1.0f};
-    for (const Mesh& mesh : meshes_) {
-        DrawMesh(mesh, material_, identity);
+    drawn_last_frame_ = 0;
+    for (const auto& entry : chunks_) {
+        const GpuChunk& gpu = entry.second;
+        if (!frustum.intersects_aabb(gpu.bounds_min, gpu.bounds_max)) {
+            continue;  // frustum culling: chunk cannot be visible
+        }
+        ++drawn_last_frame_;
+        for (const Mesh& mesh : gpu.meshes) {
+            DrawMesh(mesh, material_, identity);
+        }
     }
 }
 

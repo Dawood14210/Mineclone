@@ -5,17 +5,21 @@ built toward a reusable engine layer in `engine/` (independent of `game/`) plus 
 `game/`. The full brief lives in [docs/PRD.md](docs/PRD.md). All names, textures, and sounds are
 original — no Mojang assets.
 
-**Status: M1 (one chunk).** A window titled *Cubestead* showing one textured 16 × 128 × 16 chunk —
-stepped grass terrain with a pond, dock, tree, and hut — drawn through a procedural placeholder
-atlas with hidden faces culled. Free-flying camera, FPS counter, and unit tests included. World
-streaming, editing, and saving arrive in later milestones (M2–M6).
+**Status: M3 (player movement).** A walkable character in an endless seeded voxel world. Chunks
+(16 × 128 × 16) generate and mesh on worker threads around you, upload on the main thread, and
+unload out of radius so memory stays bounded. The player is a 0.6 × 1.8 × 0.6 box with gravity,
+jumping, and sprinting, collided against the voxel grid at a fixed 60 Hz physics step — including
+across chunk borders — so there is no falling or clipping through blocks. Terrain is a
+FastNoiseLite heightmap: grass, dirt, and stone, with sand beaches and water below sea level 48
+(the seed is fixed at 1337 for now; choosing it in a menu arrives in M5). Only frustum-visible
+chunks are drawn. Block editing arrives in M4, saving/menus in M5.
 
 ## Build
 
 Prerequisites:
 
 - CMake 3.25 or newer, a C++20 compiler (GCC 12+, Clang 16+, or MSVC v143+)
-- Git (raylib 6.0 and doctest are fetched with CMake's FetchContent at configure time)
+- Git (raylib 6.0, FastNoiseLite v1.1.1, and doctest are fetched with CMake's FetchContent at configure time)
 
 On **Linux** (Debian/Ubuntu), raylib also needs OpenGL/X11 development libraries:
 
@@ -50,32 +54,44 @@ ctest --test-dir build
 
 ## Controls (free camera)
 
-Fly up to the chunk, then around it — the chunk spans x/z ∈ [0, 16] with its terrain surface around
-y = 62–64. The HUD shows the FPS and the chunk's face/vertex counts (4,816 faces in M1).
+You spawn standing on the terrain near the origin looking north. Chunks stream in around you
+(render radius 4 chunks, i.e. 9 × 9) and unload behind you as you walk — new terrain appears at
+the edges instead of the view freezing. Physics steps at a fixed 60 Hz regardless of framerate.
+The HUD shows the FPS, meshed/wanted chunk counts, drawn (frustum-culled) chunks, total faces,
+in-flight jobs, and your position/speed/grounded state. (The old free-fly camera is retired for
+now; creative flight is a later P2 extra.)
 
 | Input | Action |
 | --- | --- |
 | Mouse | Look around (cursor captured) |
-| `W` / `A` / `S` / `D` | Move forward / left / back / right |
-| `Space` or `E` | Fly up |
+| `W` / `A` / `S` / `D` | Walk forward / left / back / right |
+| `Space` | Jump |
 | `Q` | Fly down |
-| Left `Shift` | Boost (3× speed) |
+| Left `Shift` | Sprint (1.8× speed) |
 | `Esc` or window close button | Quit |
 
 ## Layout
 
 - `engine/` — reusable, game-independent code: `window` (RAII raylib window), `free_camera`
-  (yaw/pitch free-fly camera), `fps_counter` (smoothed FPS for the HUD), `vec3` (small vector maths).
+  (yaw/pitch free-fly camera), `fps_counter` (smoothed FPS for the HUD), `vec3` (small vector maths),
+  `job_system` (thread pool with futures), and `frustum` (camera frustum planes for culling).
 - `game/` — Cubestead itself, built as the platform-independent `cubestead_game` library plus the
   app-only raylib glue: `block` (block types/properties), `chunk` (16 × 128 × 16 block storage and
   world/chunk coordinate conversion), `atlas` (procedural 128 × 128 placeholder atlas: eleven
-  16 × 16 tiles in a 4 × 4 padded grid), `chunk_mesher` (pure face-culled mesh builder),
-  `sample_chunk` (the handcrafted M1 demo chunk), `chunk_renderer` (main-thread GPU upload/draw,
-  app build only), and `main.cpp`. World generation, player, UI, and saves will join them.
+  16 × 16 tiles in a 4 × 4 padded grid), `chunk_mesher` (pure face-culled mesh builder, split before
+  raylib's 65,536-vertex limit), `chunk_snapshot` (centre chunk + neighbour halo, the mesher input),
+  `worldgen` (seeded FastNoiseLite heightmap terrain), `world` (loaded-chunk store), `chunk_streamer`
+  (coordinates worker generation/meshing around the player and bounds memory by unloading far
+  chunks), `player` (fixed-step character controller: gravity, jumping, sprinting, and axis-separated AABB collision against the voxel world), `sample_chunk` (the handcrafted M1 demo chunk, now only a mesher test fixture),
+  `world_renderer` (shared atlas texture/material, per-chunk GPU meshes, frustum-culled draws — app
+  build only), and `main.cpp`. Player, UI, and saves will join them.
 - `tests/` — doctest unit tests for the engine and game logic (`ctest`).
 - `docs/PRD.md` — product requirements and milestone plan.
 
-Only the main thread calls raylib graphics functions (including mesh upload), workers (from M2)
-will build vertex data from copied chunk snapshots, and chunk meshes are split before raylib's
-65,536-vertex limit (16-bit indices) — see the rules in `docs/PRD.md`. The M1 demo chunk is
-handcrafted; seeded terrain generation replaces it in M2.
+Only the main thread calls raylib graphics functions (including mesh upload/unload); workers build
+vertex data from generated chunk snapshots and hand plain mesh data back through futures. See the
+rules in `docs/PRD.md`.
+
+Third-party dependencies (fetched at configure time, pinned in `CMakeLists.txt`): raylib 6.0,
+FastNoiseLite v1.1.1 (MIT, Jordan Peck / Auburn University workspace), doctest 2.4.12 (MIT). All
+game art is generated procedurally at runtime — no external assets.

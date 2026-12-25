@@ -1,0 +1,198 @@
+#include "player.hpp"
+
+#include <cmath>
+#include <vector>
+
+#include "block.hpp"
+#include "world.hpp"
+
+namespace cubestead::game {
+namespace {
+
+using engine::Vec3;
+
+constexpr float kEps = 0.001f;  // clearance kept after clamping to a face
+
+struct BlockPos {
+    int x = 0;
+    int y = 0;
+    int z = 0;
+};
+
+// All solid blocks whose unit cubes strictly overlap the given AABB.
+// Touching faces (standing exactly on a floor) do not count as overlap.
+[[nodiscard]] std::vector<BlockPos> overlapping_solids(const World& world,
+                                                       const Vec3& min_corner,
+                                                       const Vec3& max_corner) {
+    std::vector<BlockPos> solids;
+    const int x0 = static_cast<int>(std::floor(min_corner.x));
+    const int x1 = static_cast<int>(std::floor(max_corner.x));
+    const int y0 = static_cast<int>(std::floor(min_corner.y));
+    const int y1 = static_cast<int>(std::floor(max_corner.y));
+    const int z0 = static_cast<int>(std::floor(min_corner.z));
+    const int z1 = static_cast<int>(std::floor(max_corner.z));
+
+    for (int by = y0; by <= y1; ++by) {
+        for (int bz = z0; bz <= z1; ++bz) {
+            for (int bx = x0; bx <= x1; ++bx) {
+                const bool overlaps =
+                    min_corner.x < static_cast<float>(bx + 1) &&
+                    max_corner.x > static_cast<float>(bx) &&
+                    min_corner.y < static_cast<float>(by + 1) &&
+                    max_corner.y > static_cast<float>(by) &&
+                    min_corner.z < static_cast<float>(bz + 1) &&
+                    max_corner.z > static_cast<float>(bz);
+                if (overlaps && is_solid(world.block_at_world(bx, by, bz))) {
+                    solids.push_back(BlockPos{bx, by, bz});
+                }
+            }
+        }
+    }
+    return solids;
+}
+
+}  // namespace
+
+Player::Player(Vec3 feet_position, float yaw_degrees, float pitch_degrees)
+    : position_(feet_position),
+      look_(Vec3{feet_position.x, feet_position.y + kEyeHeight, feet_position.z},
+            yaw_degrees, pitch_degrees) {}
+
+void Player::set_position(Vec3 feet_position) noexcept {
+    position_ = feet_position;
+    velocity_ = Vec3{};
+    on_ground_ = false;
+    look_.set_position(eye_position());
+}
+
+void Player::step(float dt, const PlayerInput& input, const World& world) {
+    if (!(dt > 0.0f) || !std::isfinite(dt)) {
+        return;
+    }
+
+    // --- Horizontal wish direction (yaw-relative, pitch ignored) ---------
+    const Vec3 fwd = look_.forward();
+    const Vec3 forward_h = engine::normalized(Vec3{fwd.x, 0.0f, fwd.z});
+    const Vec3 right_h = look_.right();
+
+    Vec3 wish{};
+    if (input.forward) {
+        wish += forward_h;
+    }
+    if (input.back) {
+        wish -= forward_h;
+    }
+    if (input.right) {
+        wish += right_h;
+    }
+    if (input.left) {
+        wish -= right_h;
+    }
+    if (engine::length_squared(wish) > 0.0f) {
+        wish = engine::normalized(wish);  // diagonals are not faster
+    }
+
+    const float speed =
+        input.sprint ? kWalkSpeed * kSprintMultiplier : kWalkSpeed;
+    velocity_.x = wish.x * speed;
+    velocity_.z = wish.z * speed;
+
+    // --- Vertical ---------------------------------------------------------
+    if (on_ground_ && input.jump) {
+        velocity_.y = kJumpVelocity;
+        on_ground_ = false;
+    }
+    velocity_.y -= kGravity * dt;
+    if (velocity_.y < -kTerminalVelocity) {
+        velocity_.y = -kTerminalVelocity;
+    }
+    on_ground_ = false;  // re-earned below if the Y move lands on solid ground
+
+    // --- Move + resolve, one axis at a time -------------------------------
+    // X axis
+    position_.x += velocity_.x * dt;
+    if (velocity_.x != 0.0f) {
+        const std::vector<BlockPos> solids =
+            overlapping_solids(world, bounds_min(), bounds_max());
+        if (!solids.empty()) {
+            if (velocity_.x > 0.0f) {
+                float limit = static_cast<float>(solids.front().x);
+                for (const BlockPos& block : solids) {
+                    limit = static_cast<float>(block.x) < limit
+                                ? static_cast<float>(block.x)
+                                : limit;
+                }
+                position_.x = limit - kHalfWidth - kEps;
+            } else {
+                float limit = static_cast<float>(solids.front().x + 1);
+                for (const BlockPos& block : solids) {
+                    limit = static_cast<float>(block.x + 1) > limit
+                                ? static_cast<float>(block.x + 1)
+                                : limit;
+                }
+                position_.x = limit + kHalfWidth + kEps;
+            }
+            velocity_.x = 0.0f;
+        }
+    }
+
+    // Z axis
+    position_.z += velocity_.z * dt;
+    if (velocity_.z != 0.0f) {
+        const std::vector<BlockPos> solids =
+            overlapping_solids(world, bounds_min(), bounds_max());
+        if (!solids.empty()) {
+            if (velocity_.z > 0.0f) {
+                float limit = static_cast<float>(solids.front().z);
+                for (const BlockPos& block : solids) {
+                    limit = static_cast<float>(block.z) < limit
+                                ? static_cast<float>(block.z)
+                                : limit;
+                }
+                position_.z = limit - kHalfWidth - kEps;
+            } else {
+                float limit = static_cast<float>(solids.front().z + 1);
+                for (const BlockPos& block : solids) {
+                    limit = static_cast<float>(block.z + 1) > limit
+                                ? static_cast<float>(block.z + 1)
+                                : limit;
+                }
+                position_.z = limit + kHalfWidth + kEps;
+            }
+            velocity_.z = 0.0f;
+        }
+    }
+
+    // Y axis
+    position_.y += velocity_.y * dt;
+    {
+        const std::vector<BlockPos> solids =
+            overlapping_solids(world, bounds_min(), bounds_max());
+        if (!solids.empty()) {
+            if (velocity_.y < 0.0f) {
+                float top = static_cast<float>(solids.front().y + 1);
+                for (const BlockPos& block : solids) {
+                    top = static_cast<float>(block.y + 1) > top
+                              ? static_cast<float>(block.y + 1)
+                              : top;
+                }
+                position_.y = top;
+                velocity_.y = 0.0f;
+                on_ground_ = true;
+            } else if (velocity_.y > 0.0f) {
+                float bottom = static_cast<float>(solids.front().y);
+                for (const BlockPos& block : solids) {
+                    bottom = static_cast<float>(block.y) < bottom
+                                 ? static_cast<float>(block.y)
+                                 : bottom;
+                }
+                position_.y = bottom - kHeight - kEps;
+                velocity_.y = 0.0f;
+            }
+        }
+    }
+
+    look_.set_position(eye_position());
+}
+
+}  // namespace cubestead::game

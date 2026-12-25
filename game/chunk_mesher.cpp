@@ -104,25 +104,29 @@ bool face_visible(BlockType block, BlockType neighbor) noexcept {
     return neighbor != block;
 }
 
-ChunkMeshData build_chunk_mesh(const Chunk& chunk, const MesherOptions& options) {
+ChunkMeshData build_chunk_mesh(const ChunkSnapshot& snapshot,
+                               const MesherOptions& options) {
     const std::size_t limit = sanitized_vertex_limit(options.max_vertices_per_submesh);
 
     ChunkMeshData result;
     SubMeshData current;
 
-    const float origin_x = static_cast<float>(chunk_origin_coord(chunk.coord().x));
-    const float origin_z = static_cast<float>(chunk_origin_coord(chunk.coord().z));
+    const int origin_x = chunk_origin_coord(snapshot.center.x);
+    const int origin_z = chunk_origin_coord(snapshot.center.z);
 
     for (int y = 0; y < kChunkHeight; ++y) {
         for (int z = 0; z < kChunkDepth; ++z) {
             for (int x = 0; x < kChunkWidth; ++x) {
-                const BlockType block = chunk.get(x, y, z);
+                const int world_x = origin_x + x;
+                const int world_z = origin_z + z;
+                const BlockType block =
+                    snapshot.block_at_world(world_x, y, world_z);
                 if (block == BlockType::Air) {
                     continue;
                 }
                 for (const FaceDef& def : kFaceDefs) {
-                    const BlockType neighbor =
-                        chunk.get(x + def.dx, y + def.dy, z + def.dz);
+                    const BlockType neighbor = snapshot.block_at_world(
+                        world_x + def.dx, y + def.dy, world_z + def.dz);
                     if (!face_visible(block, neighbor)) {
                         continue;
                     }
@@ -145,6 +149,10 @@ ChunkMeshData build_chunk_mesh(const Chunk& chunk, const MesherOptions& options)
         result.submeshes.push_back(std::move(current));
     }
     return result;
+}
+
+ChunkMeshData build_chunk_mesh(const Chunk& chunk, const MesherOptions& options) {
+    return build_chunk_mesh(make_snapshot_from_chunk(chunk), options);
 }
 
 }  // namespace cubestead::game

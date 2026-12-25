@@ -20,6 +20,7 @@
 
 #include "block.hpp"
 #include "chunk.hpp"
+#include "chunk_snapshot.hpp"
 
 namespace cubestead::game {
 
@@ -78,9 +79,15 @@ struct MesherOptions {
 //     water keeps its face).
 [[nodiscard]] bool face_visible(BlockType block, BlockType neighbor) noexcept;
 
-// Builds the face-culled mesh for one chunk. Neighbour lookups outside the
-// chunk use Chunk::get semantics (Air), so a lone chunk draws its border
-// faces; M2+ meshing against real neighbour chunks is a later change.
+// Builds the face-culled mesh for the centre chunk of `snapshot`. Border
+// faces are culled against the snapshot's halo blocks, so streaming worlds
+// mesh seamlessly across chunk borders. This is the worker-thread entry
+// point: the snapshot is an owned copy, safe to hand to any thread.
+[[nodiscard]] ChunkMeshData build_chunk_mesh(const ChunkSnapshot& snapshot,
+                                             const MesherOptions& options = {});
+
+// Builds the mesh for a lone chunk (halo reads as Air, so border faces are
+// drawn). Kept for the M1 demo chunk and tests.
 [[nodiscard]] ChunkMeshData build_chunk_mesh(const Chunk& chunk,
                                              const MesherOptions& options = {});
 

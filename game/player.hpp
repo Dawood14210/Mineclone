@@ -1,0 +1,94 @@
+#pragma once
+
+// The player character: a 0.6 x 1.8 x 0.6 box (PRD) with gravity, jumping,
+// and axis-separated AABB collision against the voxel world.
+//
+// Movement is integrated in fixed steps (kFixedStep = 1/60 s, matching the
+// PRD's fixed 60 Hz simulation step): the caller accumulates frame time and
+// calls step() a fixed number of times, so physics is deterministic and
+// independent of render framerate. Collision moves one axis at a time
+// (X, then Z, then Y) and clamps against the first solid blocks it
+// overlaps, which gives natural wall sliding and stable standing. At the
+// fixed step the fastest motion (terminal fall 50 blocks/s, sprint
+// 9 blocks/s) moves less than one block per step, so a 1-block-thick floor
+// or wall can never be tunnelled through.
+//
+// Position is the centre of the feet. Collision queries go through
+// World::block_at_world in world coordinates, so chunk borders are handled
+// exactly like anywhere else. Water is not solid yet (swimming is P2).
+
+#include "free_camera.hpp"
+#include "vec3.hpp"
+
+namespace cubestead::game {
+
+class World;
+
+struct PlayerInput {
+    bool forward = false;
+    bool back = false;
+    bool left = false;
+    bool right = false;
+    bool jump = false;
+    bool sprint = false;
+};
+
+class Player {
+public:
+    static constexpr float kHalfWidth = 0.3f;   // box is 0.6 wide
+    static constexpr float kHeight = 1.8f;
+    static constexpr float kEyeHeight = 1.62f;  // above the feet
+    static constexpr float kWalkSpeed = 5.0f;   // blocks per second
+    static constexpr float kSprintMultiplier = 1.8f;
+    static constexpr float kGravity = 30.0f;    // blocks per second squared
+    static constexpr float kJumpVelocity = 10.0f;  // ~1.67 block jump height
+    static constexpr float kTerminalVelocity = 50.0f;
+    static constexpr float kFixedStep = 1.0f / 60.0f;
+
+    Player(engine::Vec3 feet_position, float yaw_degrees = 0.0f,
+           float pitch_degrees = 0.0f);
+
+    [[nodiscard]] engine::Vec3 position() const noexcept { return position_; }
+    [[nodiscard]] engine::Vec3 velocity() const noexcept { return velocity_; }
+    [[nodiscard]] bool on_ground() const noexcept { return on_ground_; }
+
+    [[nodiscard]] float yaw_degrees() const noexcept { return look_.yaw_degrees(); }
+    [[nodiscard]] float pitch_degrees() const noexcept { return look_.pitch_degrees(); }
+    [[nodiscard]] float fov_degrees() const noexcept { return look_.fov_degrees(); }
+
+    void add_rotation(float delta_yaw_degrees, float delta_pitch_degrees) noexcept {
+        look_.add_rotation(delta_yaw_degrees, delta_pitch_degrees);
+    }
+
+    // Look directions (unit vectors, from the internal FreeCamera).
+    [[nodiscard]] engine::Vec3 forward() const noexcept { return look_.forward(); }
+    [[nodiscard]] engine::Vec3 right() const noexcept { return look_.right(); }
+    [[nodiscard]] engine::Vec3 up() const noexcept { return look_.up(); }
+    [[nodiscard]] engine::Vec3 eye_position() const noexcept {
+        return engine::Vec3{position_.x, position_.y + kEyeHeight, position_.z};
+    }
+
+    // World-space AABB of the player box.
+    [[nodiscard]] engine::Vec3 bounds_min() const noexcept {
+        return engine::Vec3{position_.x - kHalfWidth, position_.y,
+                            position_.z - kHalfWidth};
+    }
+    [[nodiscard]] engine::Vec3 bounds_max() const noexcept {
+        return engine::Vec3{position_.x + kHalfWidth, position_.y + kHeight,
+                            position_.z + kHalfWidth};
+    }
+
+    // Teleports the feet to a new position, zeroing velocity and grounding.
+    void set_position(engine::Vec3 feet_position) noexcept;
+
+    // Advances one fixed physics step (expected: dt == kFixedStep).
+    void step(float dt, const PlayerInput& input, const World& world);
+
+private:
+    engine::Vec3 position_{};
+    engine::Vec3 velocity_{};
+    engine::FreeCamera look_;
+    bool on_ground_ = false;
+};
+
+}  // namespace cubestead::game
