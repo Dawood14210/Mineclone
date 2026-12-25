@@ -35,6 +35,7 @@ public:
     void play_step();   // footstep while walking on the ground
     void play_chirp();  // birdsong chirp (ambient director trigger)
     void play_land(float strength01);  // landing thud, scaled by impact
+    void play_mine_tick();             // crack-stage tick while mining
 
     // Ambient loop beds: set the target volume (starts the loop when
     // audible); call update_ambient() once per frame to restart any

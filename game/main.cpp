@@ -62,6 +62,7 @@
 #include "clouds.hpp"
 #include "ambient.hpp"
 #include "atlas.hpp"
+#include "mining.hpp"
 #include "particles.hpp"
 #include "viewmodel.hpp"
 #include "day_cycle.hpp"
@@ -248,6 +249,7 @@ struct Session {
     cubestead::game::AmbientDirector ambient;   // soundscape (P2 extra)
     std::vector<cubestead::engine::Vec3> stars;  // night sky (P2 extra)
     cubestead::game::ViewmodelAnimator viewmodel;  // held block (P2 extra)
+    cubestead::game::MiningTracker mining;         // hold-to-mine (P2 extra)
     int seed = 1337;
     std::string world_name = "My World";
     bool unsaved_edits = false;
@@ -723,6 +725,54 @@ void draw_sky_bodies(const cubestead::engine::Vec3& eye,
 // UVs/shading mirror the mesher (top brightest, side art upright);
 // corners wind outward in the right-handed (right, up', -forward')
 // basis with the swing rotated about camera-right.
+// Mining crack overlay (P2 extra): a slightly inflated cube around the
+// targeted block textured with the current crack stage (sub-rect of the
+// strip). Depth test on (hugs the block faces), depth write off.
+void draw_crack_overlay(unsigned int texture_id, int block_x, int block_y,
+                        int block_z, int stage) {
+    const float cx = static_cast<float>(block_x) + 0.5f;
+    const float cy = static_cast<float>(block_y) + 0.5f;
+    const float cz = static_cast<float>(block_z) + 0.5f;
+    constexpr float kHalf = 0.505f;
+    const auto corner = [&cx, &cy, &cz](float sx, float sy, float sz) {
+        return Vec3{cx + sx * kHalf, cy + sy * kHalf, cz + sz * kHalf};
+    };
+    const float u0 = static_cast<float>(stage) / 10.0f;
+    const float u1 = static_cast<float>(stage + 1) / 10.0f;
+    const auto face = [&](const Vec3& c0, const Vec3& c1, const Vec3& c2,
+                          const Vec3& c3) {
+        const Vec3 corners[4] = {c0, c1, c2, c3};
+        const float uvs[4][2] = {{u0, 0.0f}, {u1, 0.0f}, {u1, 1.0f}, {u0, 1.0f}};
+        const int order[6] = {0, 1, 2, 0, 2, 3};
+        for (const int idx : order) {
+            rlTexCoord2f(uvs[idx][0], uvs[idx][1]);
+            rlVertex3f(corners[idx].x, corners[idx].y, corners[idx].z);
+        }
+    };
+
+    BeginBlendMode(BLEND_ALPHA);
+    rlDisableDepthMask();
+    rlSetTexture(texture_id);
+    rlBegin(RL_TRIANGLES);
+    rlColor4ub(255, 255, 255, 255);
+    face(corner(-1, 1, -1), corner(-1, 1, 1), corner(1, 1, 1),
+         corner(1, 1, -1));  // top
+    face(corner(-1, -1, -1), corner(1, -1, -1), corner(1, -1, 1),
+         corner(-1, -1, 1));  // bottom
+    face(corner(-1, -1, 1), corner(1, -1, 1), corner(1, 1, 1),
+         corner(-1, 1, 1));  // +Z
+    face(corner(1, -1, -1), corner(-1, -1, -1), corner(-1, 1, -1),
+         corner(1, 1, -1));  // -Z
+    face(corner(1, -1, 1), corner(1, -1, -1), corner(1, 1, -1),
+         corner(1, 1, 1));  // +X
+    face(corner(-1, -1, -1), corner(-1, -1, 1), corner(-1, 1, 1),
+         corner(-1, 1, -1));  // -X
+    rlEnd();
+    rlSetTexture(0);
+    rlEnableDepthMask();
+    EndBlendMode();
+}
+
 void draw_viewmodel(cubestead::game::BlockType block, unsigned int texture_id,
                     const cubestead::engine::Vec3& eye,
                     const cubestead::engine::Vec3& right,
@@ -889,6 +939,21 @@ int main() {
     EnableCursor();  // the game starts on the title menu
     SoundBank sfx;   // procedural break/place/footstep sounds (M6)
 
+    // Crack-stage strip for the mining overlay (P2 extra), uploaded once.
+    Texture2D crack_texture{};
+    {
+        const cubestead::game::AtlasPixels strip =
+            cubestead::game::generate_crack_strip();
+        Image crack_image{};
+        crack_image.data = const_cast<std::uint8_t*>(strip.rgba.data());
+        crack_image.width = strip.width;
+        crack_image.height = strip.height;
+        crack_image.mipmaps = 1;
+        crack_image.format = PIXELFORMAT_UNCOMPRESSED_R8G8B8A8;
+        crack_texture = LoadTextureFromImage(crack_image);
+        SetTextureFilter(crack_texture, TEXTURE_FILTER_POINT);
+    }
+
     GameSettings settings{};
     std::optional<SaveData> existing_save = load_game(kSavePath);
     if (existing_save) {
@@ -908,6 +973,7 @@ int main() {
     AppState state = AppState::Title;
     TextField focused_field = TextField::None;
     float physics_accumulator = 0.0f;
+    int last_crack_stage = -1;  // mining tick-sound edge (P2 extra)
     Vec3 last_feet{};           // for footstep distance tracking
     float step_distance = 0.0f;
     bool inventory_open = false;  // E-key inventory overlay (P2)
@@ -1134,10 +1200,42 @@ int main() {
                         session->hotbar.select(static_cast<std::size_t>(slot));
                     }
                 }
+                // Hold-to-mine (P2 extra): progress tracks the targeted
+                // cell while LMB is held; broke_now fires on completion
+                // (instant for soft blocks). Repeated viewmodel chops and
+                // a tick per crack stage sell the effort.
+                bool broke_now = false;
+                {
+                    cubestead::game::MineTarget mine_target{};
+                    if (current_target && current_target->hit) {
+                        mine_target.valid = true;
+                        mine_target.x = current_target->block_x;
+                        mine_target.y = current_target->block_y;
+                        mine_target.z = current_target->block_z;
+                        mine_target.type =
+                            session->streamer.world().block_at_world(
+                                mine_target.x, mine_target.y, mine_target.z);
+                    }
+                    broke_now = session->mining.update(
+                        delta, IsMouseButtonDown(MOUSE_BUTTON_LEFT),
+                        mine_target);
+                    if (session->mining.progress() > 0.0f) {
+                        if (session->viewmodel.swing_t() >= 1.0f) {
+                            session->viewmodel.trigger_swing();
+                        }
+                        const int stage = session->mining.crack_stage();
+                        if (stage > last_crack_stage) {
+                            sfx.play_mine_tick();
+                        }
+                        last_crack_stage = stage;
+                    } else {
+                        last_crack_stage = -1;
+                    }
+                }
                 if (current_target->hit) {
                     BlockEditResult edit;
                     bool edit_is_break = false;
-                    if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                    if (broke_now) {
                         edit = break_block(session->streamer.world(), *current_target);
                         edit_is_break = true;
                     } else if (IsMouseButtonPressed(MOUSE_BUTTON_RIGHT)) {
@@ -1216,6 +1314,13 @@ int main() {
                                   static_cast<float>(current_target->block_y) + 0.5f,
                                   static_cast<float>(current_target->block_z) + 0.5f},
                           1.002f, 1.002f, 1.002f, Color{25, 25, 25, 255});
+        }
+        if (current_target && current_target->hit &&
+            session->mining.crack_stage() >= 0) {
+            draw_crack_overlay(crack_texture.id, current_target->block_x,
+                               current_target->block_y,
+                               current_target->block_z,
+                               session->mining.crack_stage());
         }
         if (!submerged) {
             draw_sky_bodies(pose.eye, pose.right, pose.up, session->stars,
@@ -1442,5 +1547,6 @@ int main() {
     if (session && session->unsaved_edits) {
         (void)save_session();
     }
+    UnloadTexture(crack_texture);
     return 0;
 }  // ~Session (streamer workers, then renderer GPU meshes), ~Window (RAII).

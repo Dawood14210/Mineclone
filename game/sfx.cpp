@@ -243,6 +243,10 @@ void SoundBank::play_land(float strength01) {
          0.35f + 0.55f * std::clamp(strength01, 0.0f, 1.0f));
 }
 
+void SoundBank::play_mine_tick() {
+    play(place_sound_, 0.3f);  // short thock reads as a mining tick
+}
+
 void SoundBank::set_wind_volume(float volume) {
     wind_volume_ = std::clamp(volume, 0.0f, 1.0f);
     if (!ready_) {
