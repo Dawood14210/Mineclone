@@ -47,8 +47,10 @@ public:
 
     // Draws every uploaded chunk whose bounds intersect `frustum`.
     // Vertices are already in world space, so the transform is identity.
-    // Call between BeginMode3D/EndMode3D.
-    void draw(const engine::Frustum& frustum) const;
+    // Call between BeginMode3D/EndMode3D. Opaque meshes draw first;
+    // transparent meshes (water/glass/leaves) draw second, blended and
+    // sorted back-to-front by chunk distance from `camera_position`.
+    void draw(const engine::Frustum& frustum, engine::Vec3 camera_position) const;
 
     [[nodiscard]] bool has_chunk(ChunkCoord coord) const {
         return chunks_.find(coord) != chunks_.end();
@@ -62,7 +64,8 @@ public:
 
 private:
     struct GpuChunk {
-        std::vector<Mesh> meshes;
+        std::vector<Mesh> meshes;              // opaque pass
+        std::vector<Mesh> transparent_meshes;  // blended pass
         std::size_t face_count = 0;
         engine::Vec3 bounds_min{};
         engine::Vec3 bounds_max{};

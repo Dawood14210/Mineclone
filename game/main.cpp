@@ -1,4 +1,4 @@
-// Cubestead - M5 entry point.
+// Cubestead - M6 entry point.
 //
 // Opens a window titled "Cubestead". The game starts on a title menu over
 // a live view of a seeded voxel world (chunks generate/mesh on worker
@@ -20,6 +20,11 @@
 // settings, and every edited chunk, so quitting and reloading restores
 // edits and position exactly (see save.hpp). The title menu starts a new
 // world from an entered name+seed, or continues the saved world.
+//
+// Polish (M6): trees and caves in the world generator, transparent
+// water/glass/leaves drawn in a blended second pass, per-face shading
+// plus ambient occlusion baked into vertex colours by the mesher, and
+// procedural break/place/footstep sounds (see sfx.hpp).
 //
 // Controls: mouse look, WASD walk, Space jump, Left Shift sprint,
 // Left Click break / Right Click place (within 6 blocks; the targeted
@@ -52,6 +57,7 @@
 #include "hotbar.hpp"
 #include "player.hpp"
 #include "save.hpp"
+#include "sfx.hpp"
 #include "vec3.hpp"
 #include "window.hpp"
 #include "world_renderer.hpp"
@@ -73,6 +79,7 @@ using cubestead::game::Hotbar;
 using cubestead::game::Player;
 using cubestead::game::PlayerInput;
 using cubestead::game::SaveData;
+using cubestead::game::SoundBank;
 using cubestead::game::WorldGenParams;
 using cubestead::game::WorldGenerator;
 using cubestead::game::WorldRenderer;
@@ -138,6 +145,30 @@ enum class PauseAction { None, Resume, Save, SaveAndTitle };
 
 [[nodiscard]] Vec3 spawn_position(int seed) {
     const WorldGenerator preview(make_params(seed));
+    // Prefer a spawn column with no tree trunk within 2 blocks, so the
+    // player never starts inside a trunk or canopy.
+    constexpr int kOffsets[][2] = {{0, 0},  {2, 0},  {-2, 0}, {0, 2},  {0, -2},
+                                   {2, 2},  {-2, -2}, {4, 0},  {0, 4},  {-4, 0},
+                                   {0, -4}, {4, 4},   {-4, -4}};
+    for (const auto& offset : kOffsets) {
+        const int cx = 8 + offset[0];
+        const int cz = 8 + offset[1];
+        bool clear = true;
+        for (int dz = -2; dz <= 2 && clear; ++dz) {
+            for (int dx = -2; dx <= 2; ++dx) {
+                if (preview.is_tree_trunk(cx + dx, cz + dz)) {
+                    clear = false;
+                    break;
+                }
+            }
+        }
+        if (clear) {
+            const float feet_y =
+                static_cast<float>(preview.terrain_height(cx, cz) + 1) + 0.5f;
+            return Vec3{static_cast<float>(cx) + 0.5f, feet_y,
+                        static_cast<float>(cz) + 0.5f};
+        }
+    }
     const float feet_y = static_cast<float>(preview.terrain_height(8, 8) + 1) + 0.5f;
     return Vec3{8.5f, feet_y, 8.5f};
 }
@@ -492,6 +523,7 @@ int main() {
     Window window(config);
     SetExitKey(0);   // Esc is ours: pause in game, quit from the title menu
     EnableCursor();  // the game starts on the title menu
+    SoundBank sfx;   // procedural break/place/footstep sounds (M6)
 
     GameSettings settings{};
     std::optional<SaveData> existing_save = load_game(kSavePath);
@@ -512,6 +544,8 @@ int main() {
     AppState state = AppState::Title;
     TextField focused_field = TextField::None;
     float physics_accumulator = 0.0f;
+    Vec3 last_feet{};           // for footstep distance tracking
+    float step_distance = 0.0f;
     std::optional<RaycastHit> current_target;
     std::string feedback_text;
     bool quit = false;
@@ -549,6 +583,8 @@ int main() {
     const auto enter_playing = [&]() {
         state = AppState::Playing;
         physics_accumulator = 0.0f;
+        last_feet = session->player.position();
+        step_distance = 0.0f;
         feedback_text.clear();
         DisableCursor();
     };
@@ -591,6 +627,21 @@ int main() {
                     physics_accumulator = 0.0f;
                 }
 
+                // Footsteps: every ~2.2 blocks travelled while grounded.
+                const Vec3 feet_now = session->player.position();
+                if (session->player.on_ground()) {
+                    const float dx = feet_now.x - last_feet.x;
+                    const float dz = feet_now.z - last_feet.z;
+                    step_distance += std::sqrt(dx * dx + dz * dz);
+                    if (step_distance > 2.2f) {
+                        sfx.play_step();
+                        step_distance = 0.0f;
+                    }
+                } else {
+                    step_distance = 0.0f;
+                }
+                last_feet = feet_now;
+
                 // Block targeting + editing (M4): DDA raycast from the eye,
                 // up to kEditReach blocks. Wheel/number keys pick the block
                 // to place; left click breaks, right click places. Edits
@@ -610,14 +661,21 @@ int main() {
                 }
                 if (current_target->hit) {
                     BlockEditResult edit;
+                    bool edit_is_break = false;
                     if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
                         edit = break_block(session->streamer.world(), *current_target);
+                        edit_is_break = true;
                     } else if (IsMouseButtonPressed(MOUSE_BUTTON_RIGHT)) {
                         edit = place_block(session->streamer.world(), *current_target,
                                            session->hotbar.selected_block(),
                                            session->player);
                     }
                     if (edit.changed) {
+                        if (edit_is_break) {
+                            sfx.play_break();
+                        } else {
+                            sfx.play_place();
+                        }
                         session->streamer.record_edit(edit.chunk);
                         session->unsaved_edits = true;
                         for (const ChunkCoord coord :
@@ -647,7 +705,7 @@ int main() {
 
         window.begin_frame(kSkyColor);
         BeginMode3D(to_raylib_camera(session->player));
-        session->renderer.draw(frustum);
+        session->renderer.draw(frustum, session->player.eye_position());
         if (current_target && current_target->hit) {
             DrawCubeWires(Vector3{static_cast<float>(current_target->block_x) + 0.5f,
                                   static_cast<float>(current_target->block_y) + 0.5f,

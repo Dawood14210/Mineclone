@@ -116,7 +116,8 @@ if(CUBESTEAD_BUILD_APP)
 
     add_executable(cubestead_app
         game/main.cpp
-        game/world_renderer.cpp)
+        game/world_renderer.cpp
+        game/sfx.cpp)
     set_target_properties(cubestead_app PROPERTIES OUTPUT_NAME "Cubestead")
     target_link_libraries(cubestead_app PRIVATE cubestead::engine cubestead::game)
     cubestead_apply_warnings(cubestead_app)
