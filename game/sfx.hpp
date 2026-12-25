@@ -42,6 +42,7 @@ public:
     // loop that just ended.
     void set_wind_volume(float volume);
     void set_water_volume(float volume);
+    void set_rain_volume(float volume);
     void update_ambient();
 
     [[nodiscard]] bool ready() const noexcept { return ready_; }
@@ -56,8 +57,10 @@ private:
     Sound land_sound_{};
     Sound wind_sound_{};
     Sound water_sound_{};
+    Sound rain_sound_{};
     float wind_volume_ = 0.0f;
     float water_volume_ = 0.0f;
+    float rain_volume_ = 0.0f;
     bool ready_ = false;
     bool owns_device_ = false;
 };

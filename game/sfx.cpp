@@ -196,6 +196,10 @@ SoundBank::SoundBank() {
     water_sound_ = load_from_wave(make_loop_wave(
         /*seconds=*/3.0f, /*smoothing=*/0.28f, /*lfo_hz=*/0.45f,
         /*lfo_depth=*/0.65f, /*raw_mix=*/0.25f, /*amplitude=*/0.8f));
+    // Rain: brighter, denser hiss than the water lap.
+    rain_sound_ = load_from_wave(make_loop_wave(
+        /*seconds=*/3.5f, /*smoothing=*/0.42f, /*lfo_hz=*/0.35f,
+        /*lfo_depth=*/0.35f, /*raw_mix=*/0.5f, /*amplitude=*/0.85f));
 }
 
 SoundBank::~SoundBank() {
@@ -207,6 +211,7 @@ SoundBank::~SoundBank() {
         UnloadSound(land_sound_);
         UnloadSound(wind_sound_);
         UnloadSound(water_sound_);
+        UnloadSound(rain_sound_);
     }
     if (owns_device_) {
         CloseAudioDevice();
@@ -269,6 +274,17 @@ void SoundBank::set_water_volume(float volume) {
     }
 }
 
+void SoundBank::set_rain_volume(float volume) {
+    rain_volume_ = std::clamp(volume, 0.0f, 1.0f);
+    if (!ready_) {
+        return;
+    }
+    SetSoundVolume(rain_sound_, rain_volume_ * 0.8f);
+    if (rain_volume_ > 0.002f && !IsSoundPlaying(rain_sound_)) {
+        PlaySound(rain_sound_);
+    }
+}
+
 void SoundBank::update_ambient() {
     if (!ready_) {
         return;
@@ -278,6 +294,9 @@ void SoundBank::update_ambient() {
     }
     if (water_volume_ > 0.002f && !IsSoundPlaying(water_sound_)) {
         PlaySound(water_sound_);
+    }
+    if (rain_volume_ > 0.002f && !IsSoundPlaying(rain_sound_)) {
+        PlaySound(rain_sound_);
     }
 }
 

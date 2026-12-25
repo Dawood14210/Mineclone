@@ -63,6 +63,7 @@
 #include "ambient.hpp"
 #include "atlas.hpp"
 #include "mining.hpp"
+#include "weather.hpp"
 #include "particles.hpp"
 #include "viewmodel.hpp"
 #include "day_cycle.hpp"
@@ -250,6 +251,7 @@ struct Session {
     std::vector<cubestead::engine::Vec3> stars;  // night sky (P2 extra)
     cubestead::game::ViewmodelAnimator viewmodel;  // held block (P2 extra)
     cubestead::game::MiningTracker mining;         // hold-to-mine (P2 extra)
+    cubestead::game::WeatherDirector weather;      // rain cycle (P2 extra)
     int seed = 1337;
     std::string world_name = "My World";
     bool unsaved_edits = false;
@@ -856,6 +858,46 @@ void draw_viewmodel(cubestead::game::BlockType block, unsigned int texture_id,
     EndBlendMode();
 }
 
+// Rain streaks (P2 extra): short vertical quads billboarded around the
+// view axis, alpha from each drop's intensity, day/night tinted.
+void draw_rain(const std::vector<cubestead::game::RainDrop>& drops,
+               const cubestead::engine::Vec3& right, const Color& tint) {
+    if (drops.empty()) {
+        return;
+    }
+    const auto mul = [](unsigned char a, unsigned char b) {
+        return static_cast<unsigned char>(
+            (static_cast<unsigned>(a) * static_cast<unsigned>(b)) / 255u);
+    };
+    BeginBlendMode(BLEND_ALPHA);
+    rlDisableDepthMask();
+    rlSetTexture(0);
+    rlBegin(RL_TRIANGLES);
+    for (const cubestead::game::RainDrop& drop : drops) {
+        const unsigned char alpha = mul(
+            static_cast<unsigned char>(drop.intensity * 255.0f * 0.55f),
+            tint.a);
+        rlColor4ub(mul(168, tint.r), mul(188, tint.g), mul(214, tint.b),
+                   alpha);
+        const Vec3 base{drop.x, drop.y, drop.z};
+        const Vec3 top = base + Vec3{0.0f, 0.85f, 0.0f};
+        const Vec3 side = right * 0.02f;
+        const Vec3 bl = base - side;
+        const Vec3 br = base + side;
+        const Vec3 tr = top + side;
+        const Vec3 tl = top - side;
+        rlVertex3f(bl.x, bl.y, bl.z);
+        rlVertex3f(br.x, br.y, br.z);
+        rlVertex3f(tr.x, tr.y, tr.z);
+        rlVertex3f(bl.x, bl.y, bl.z);
+        rlVertex3f(tr.x, tr.y, tr.z);
+        rlVertex3f(tl.x, tl.y, tl.z);
+    }
+    rlEnd();
+    rlEnableDepthMask();
+    EndBlendMode();
+}
+
 void draw_particles(const cubestead::game::ParticleSystem& system,
                     const cubestead::engine::Vec3& right,
                     const cubestead::engine::Vec3& up, const Color& tint) {
@@ -1017,8 +1059,10 @@ int main() {
         const float speed01 = std::clamp(speed / 10.0f, 0.0f, 1.0f);
         cubestead::game::AmbientState state{};
         state.daylight = session->day_cycle.daylight();
-        state.wind_base =
-            std::clamp(0.15f + altitude * 0.65f + speed01 * 0.2f, 0.0f, 1.0f);
+        state.wind_base = std::clamp(
+            0.15f + altitude * 0.65f + speed01 * 0.2f +
+                session->weather.rain_amount() * 0.25f,
+            0.0f, 1.0f);
         state.near_water =
             session->player.in_water() || session->player.eye_submerged();
         state.submerged = session->player.eye_submerged();
@@ -1028,6 +1072,24 @@ int main() {
         sfx.set_water_volume(levels.water_volume);
         if (levels.chirp_now) {
             sfx.play_chirp();
+        }
+        {
+            // Rain is audible everywhere but muffled without open sky.
+            const Vec3 eye = session->player.eye_position();
+            const int bx = static_cast<int>(std::floor(eye.x));
+            const int bz = static_cast<int>(std::floor(eye.z));
+            bool exposed = true;
+            for (int y = static_cast<int>(std::floor(eye.y)) + 1;
+                 y < cubestead::game::kChunkHeight; ++y) {
+                if (cubestead::game::block_props(
+                        session->streamer.world().block_at_world(bx, y, bz))
+                        .opaque) {
+                    exposed = false;
+                    break;
+                }
+            }
+            sfx.set_rain_volume(session->weather.rain_amount() *
+                                (exposed ? 1.0f : 0.12f));
         }
         sfx.update_ambient();
     };
@@ -1089,6 +1151,7 @@ int main() {
             session->player.add_rotation(delta * 3.0f, 0.0f);
             session->cloud_drift_cells +=
                 delta * cubestead::game::kCloudDriftCellsPerSecond;
+            session->weather.update(delta);
             apply_ambient(delta);
             service_streamer();
             handle_field_input(focused_field, name_text, seed_text);
@@ -1166,6 +1229,7 @@ int main() {
                         std::sqrt(vm_vel.x * vm_vel.x + vm_vel.z * vm_vel.z),
                         session->player.on_ground());
                 }
+                session->weather.update(delta);
                 apply_ambient(delta);
 
                 // Footsteps: every ~2.2 blocks travelled while grounded.
@@ -1296,14 +1360,44 @@ int main() {
         // Underwater murk: a short far plane clips distant chunks into
         // the blue clear colour below (see underwater_sky).
         const bool submerged = session->player.eye_submerged();
+        // Open sky above the rendered eye? Gates visible rain streaks.
+        const bool sky_exposed = [&session, &pose]() {
+            const int bx = static_cast<int>(std::floor(pose.eye.x));
+            const int bz = static_cast<int>(std::floor(pose.eye.z));
+            for (int y = static_cast<int>(std::floor(pose.eye.y)) + 1;
+                 y < cubestead::game::kChunkHeight; ++y) {
+                if (cubestead::game::block_props(
+                        session->streamer.world().block_at_world(bx, y, bz))
+                        .opaque) {
+                    return false;
+                }
+            }
+            return true;
+        }();
         const Frustum frustum = Frustum::from_camera(
             pose.eye, pose.forward, pose.right, pose.up,
             session->player.render_fov_degrees(), aspect, /*near_plane=*/0.1f,
             /*far_plane=*/submerged ? 16.0f : 220.0f);
 
-        session->renderer.set_tint(
-            to_raylib_color(session->day_cycle.sun_tint()));
-        const SkyColor sky = session->day_cycle.sky_color();
+        {
+            Color tint = to_raylib_color(session->day_cycle.sun_tint());
+            if (!submerged) {  // rain dims the scene under grey skies
+                const float dim =
+                    1.0f - 0.22f * session->weather.rain_amount();
+                tint.r = static_cast<unsigned char>(tint.r * dim);
+                tint.g = static_cast<unsigned char>(tint.g * dim);
+                tint.b = static_cast<unsigned char>(tint.b * dim);
+            }
+            session->renderer.set_tint(tint);
+        }
+        SkyColor sky = session->day_cycle.sky_color();
+        if (!submerged && session->weather.rain_amount() > 0.0f) {
+            const float rain_mix = session->weather.rain_amount() * 0.55f;
+            const SkyColor grey{0.32f, 0.40f, 0.52f};
+            sky = SkyColor{sky.r + (grey.r - sky.r) * rain_mix,
+                           sky.g + (grey.g - sky.g) * rain_mix,
+                           sky.b + (grey.b - sky.b) * rain_mix};
+        }
         window.begin_frame(submerged ? to_raylib_color(underwater_sky(sky))
                                      : to_raylib_color(sky));
         BeginMode3D(
@@ -1331,6 +1425,17 @@ int main() {
         draw_cloud_layer(static_cast<std::uint32_t>(session->seed),
                          session->cloud_drift_cells, pose.eye,
                          to_raylib_color(session->day_cycle.sun_tint()));
+        if (session->weather.rain_amount() > 0.01f) {
+            draw_rain(cubestead::game::build_rain_drops(
+                          static_cast<std::uint32_t>(session->seed),
+                          static_cast<int>(std::floor(pose.eye.x)),
+                          static_cast<int>(std::floor(pose.eye.y)),
+                          static_cast<int>(std::floor(pose.eye.z)),
+                          session->weather.rain_amount(),
+                          static_cast<float>(GetTime()), sky_exposed),
+                      pose.right,
+                      to_raylib_color(session->day_cycle.sun_tint()));
+        }
         draw_particles(session->particles, pose.right, pose.up,
                        to_raylib_color(session->day_cycle.sun_tint()));
         if (state == AppState::Playing && !inventory_open) {
