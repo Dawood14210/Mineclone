@@ -1,0 +1,16 @@
+# Build output (FetchContent downloads land in here too)
+build/
+build-*/
+out/
+dist/
+
+# IDE / editor
+.vscode/
+.idea/
+*.user
+*.suo
+CMakeUserPresets.json
+
+# OS noise
+.DS_Store
+Thumbs.db
