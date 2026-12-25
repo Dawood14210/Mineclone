@@ -149,6 +149,28 @@ StreamerUpdate ChunkStreamer::update(ChunkCoord focus) {
             !in_radius(coord, focus, render_radius_)) {
             continue;  // stale (edited or player left) or failed: drop silently
         }
+        const auto edited_it = edited_chunks_.find(coord);
+        if (job_result.generated_chunk && edited_it != edited_chunks_.end() &&
+            !world_.has_chunk(coord)) {
+            // An edited overlay (live edit or loaded save) replaces the
+            // freshly generated blocks. The mesh from this job was built
+            // from purely generated data, so discard it: insert the
+            // edited copy and queue a World-snapshot remesh instead.
+            // Loaded, meshed neighbours remesh too — their border halo
+            // against this chunk just changed.
+            world_.insert_chunk(edited_it->second);
+            ++chunk_versions_[coord];
+            remesh_pending_.insert(coord);
+            const ChunkCoord neighbours[4] = {
+                ChunkCoord{coord.x + 1, coord.z}, ChunkCoord{coord.x - 1, coord.z},
+                ChunkCoord{coord.x, coord.z + 1}, ChunkCoord{coord.x, coord.z - 1}};
+            for (const ChunkCoord neighbour : neighbours) {
+                if (meshed_.contains(neighbour)) {
+                    invalidate_chunk(neighbour);
+                }
+            }
+            continue;
+        }
         if (job_result.generated_chunk && !world_.has_chunk(coord)) {
             world_.insert_chunk(std::move(*job_result.generated_chunk));
         }
@@ -165,6 +187,33 @@ void ChunkStreamer::invalidate_chunk(ChunkCoord coord) {
     ++chunk_versions_[coord];
     remesh_pending_.insert(coord);
     meshed_.erase(coord);
+}
+
+void ChunkStreamer::record_edit(ChunkCoord coord) {
+    if (const Chunk* chunk = world_.find_chunk(coord)) {
+        edited_chunks_[coord] = *chunk;
+    }
+}
+
+void ChunkStreamer::set_edited_chunks(
+    std::unordered_map<ChunkCoord, Chunk, ChunkCoordHash> edited) {
+    edited_chunks_ = std::move(edited);
+}
+
+void ChunkStreamer::ensure_chunk_loaded(ChunkCoord coord) {
+    if (world_.has_chunk(coord)) {
+        return;
+    }
+    if (const auto it = edited_chunks_.find(coord);
+        it != edited_chunks_.end()) {
+        world_.insert_chunk(it->second);
+    } else {
+        world_.ensure_chunk(coord);
+    }
+}
+
+void ChunkStreamer::set_render_radius(int radius_chunks) {
+    render_radius_ = radius_chunks < 1 ? 1 : (radius_chunks > 8 ? 8 : radius_chunks);
 }
 
 unsigned int ChunkStreamer::version_of(ChunkCoord coord) const {

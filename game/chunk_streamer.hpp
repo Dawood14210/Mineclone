@@ -17,9 +17,13 @@
 //     these bound memory to O(radius^2) chunks regardless of how far or
 //     how long the player walks.
 //
-// There is no editing yet (M4), so a chunk keeps the exact blocks its seed
-// generates; regenerating an unloaded chunk after the player returns is
-// therefore lossless for now.
+// Edited chunks (M4+): player edits mutate the World on the main thread;
+// record_edit() then snapshots the chunk into edited_chunks_, the
+// persistence overlay. When a chunk (re)generates, an overlay copy (if
+// any) replaces the generated blocks and the chunk remeshes from the
+// World, so edits survive unloading and, via save_game (M5), restarts.
+// Without an overlay a chunk always keeps the exact blocks its seed
+// generates, so regeneration is lossless.
 
 #include <cstddef>
 #include <future>
@@ -66,6 +70,33 @@ public:
     // the World. The previous GPU mesh stays up until the remesh result
     // replaces it.
     void invalidate_chunk(ChunkCoord coord);
+
+    // Records the current World blocks of `coord` as an edited chunk
+    // (persistence overlay). Call after a successful edit in that chunk.
+    // No-op when the chunk is not loaded.
+    void record_edit(ChunkCoord coord);
+
+    // Replaces the persistence overlay (used when loading a save). Takes
+    // ownership of the map.
+    void set_edited_chunks(
+        std::unordered_map<ChunkCoord, Chunk, ChunkCoordHash> edited);
+
+    [[nodiscard]] const std::unordered_map<ChunkCoord, Chunk, ChunkCoordHash>&
+    edited_chunks() const noexcept {
+        return edited_chunks_;
+    }
+    [[nodiscard]] std::size_t edited_chunk_count() const noexcept {
+        return edited_chunks_.size();
+    }
+
+    // Loads `coord` into the World synchronously if needed, applying the
+    // edited-chunk overlay when one exists. Used to prime the spawn area
+    // before the first streamer update so physics has ground to stand on.
+    void ensure_chunk_loaded(ChunkCoord coord);
+
+    // Sets the render radius in chunks, clamped to [1, 8]. Takes effect
+    // on the next update(): newly wanted chunks generate, far ones unload.
+    void set_render_radius(int radius_chunks);
 
     [[nodiscard]] const World& world() const noexcept { return world_; }
     // Mutable access for the owning (main) thread, e.g. priming the spawn
@@ -114,6 +145,9 @@ private:
     // still matches, which is how edits racing in-flight jobs stay safe.
     std::unordered_map<ChunkCoord, unsigned int, ChunkCoordHash> chunk_versions_;
     std::unordered_set<ChunkCoord, ChunkCoordHash> remesh_pending_;
+    // Persistence overlay: full block data for every edited chunk. Kept
+    // across unloads so edits (and saves) survive streaming.
+    std::unordered_map<ChunkCoord, Chunk, ChunkCoordHash> edited_chunks_;
 };
 
 }  // namespace cubestead::game
