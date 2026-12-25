@@ -42,7 +42,8 @@ add_library(cubestead_engine STATIC
     engine/free_camera.cpp
     engine/fps_counter.cpp
     engine/frustum.cpp
-    engine/job_system.cpp)
+    engine/job_system.cpp
+    engine/voxel_raycast.cpp)
 add_library(cubestead::engine ALIAS cubestead_engine)
 
 target_include_directories(cubestead_engine PUBLIC
@@ -74,12 +75,15 @@ target_compile_features(fastnoise_lite INTERFACE cxx_std_20)
 # Game library (platform independent: blocks, chunks, atlas, mesher)
 # -----------------------------------------------------------------------------
 add_library(cubestead_game STATIC
+    game/editing.cpp
+    game/hotbar.cpp
     game/atlas.cpp
     game/chunk_mesher.cpp
     game/chunk_snapshot.cpp
     game/chunk_streamer.cpp
     game/player.cpp
     game/sample_chunk.cpp
+    game/save.cpp
     game/world.cpp
     game/worldgen.cpp)
 add_library(cubestead::game ALIAS cubestead_game)
@@ -112,7 +116,8 @@ if(CUBESTEAD_BUILD_APP)
 
     add_executable(cubestead_app
         game/main.cpp
-        game/world_renderer.cpp)
+        game/world_renderer.cpp
+        game/sfx.cpp)
     set_target_properties(cubestead_app PROPERTIES OUTPUT_NAME "Cubestead")
     target_link_libraries(cubestead_app PRIVATE cubestead::engine cubestead::game)
     cubestead_apply_warnings(cubestead_app)
@@ -147,7 +152,10 @@ if(BUILD_TESTING)
         tests/m0_tests.cpp
         tests/m1_tests.cpp
         tests/m2_tests.cpp
-        tests/m3_tests.cpp)
+        tests/m3_tests.cpp
+    tests/m4_tests.cpp
+    tests/m5_tests.cpp
+    tests/m6_tests.cpp)
     target_link_libraries(cubestead_tests PRIVATE
         cubestead::engine cubestead::game doctest::doctest)
     cubestead_apply_warnings(cubestead_tests)

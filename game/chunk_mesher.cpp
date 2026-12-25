@@ -56,6 +56,27 @@ constexpr FaceDef kFaceDefs[] = {
      {{0.0f, 1.0f}, {1.0f, 1.0f}, {1.0f, 0.0f}, {0.0f, 0.0f}}},
 };
 
+// Per-direction brightness (Minecraft-like): sky-facing brightest, floor
+// darkest. Multiplied by the per-vertex AO term below.
+[[nodiscard]] constexpr float face_shade(Face face) noexcept {
+    switch (face) {
+        case Face::Top:
+            return 1.0f;
+        case Face::Bottom:
+            return 0.5f;
+        case Face::North:
+        case Face::South:
+            return 0.8f;
+        case Face::East:
+        case Face::West:
+            return 0.62f;
+    }
+    return 1.0f;
+}
+
+// AO level (0 = fully occluded corner .. 3 = open) to brightness.
+inline constexpr float kAoBrightness[4] = {0.52f, 0.68f, 0.84f, 1.0f};
+
 [[nodiscard]] std::size_t sanitized_vertex_limit(std::size_t requested) noexcept {
     if (requested < 4u) {
         return 4u;
@@ -67,25 +88,74 @@ constexpr FaceDef kFaceDefs[] = {
     return rounded == 0u ? 4u : rounded;
 }
 
+// Ambient-occlusion level for one face corner: 0 (darkest) .. 3 (brightest).
+// The occluders live in the neighbour layer just outside the face; a corner
+// touches three of them — two edge neighbours and the diagonal corner cell.
+// Edge+edge both solid always means fully occluded, corner or not.
+[[nodiscard]] int vertex_ao_level(const ChunkSnapshot& snapshot, int block_x,
+                                  int block_y, int block_z, const FaceDef& def,
+                                  int corner, int t1, int t2) {
+    const int cell[3] = {block_x + def.dx, block_y + def.dy, block_z + def.dz};
+    const int s1 = def.corners[corner][t1] > 0.5f ? 1 : -1;
+    const int s2 = def.corners[corner][t2] > 0.5f ? 1 : -1;
+    const auto occludes = [&](int o1, int o2) {
+        int c[3] = {cell[0], cell[1], cell[2]};
+        c[t1] += o1;
+        c[t2] += o2;
+        return is_opaque(snapshot.block_at_world(c[0], c[1], c[2]));
+    };
+    const bool side1 = occludes(s1, 0);
+    const bool side2 = occludes(0, s2);
+    if (side1 && side2) {
+        return 0;
+    }
+    const bool diag = occludes(s1, s2);
+    return 3 - (static_cast<int>(side1) + static_cast<int>(side2) +
+                static_cast<int>(diag));
+}
+
 void append_face(SubMeshData& submesh, const FaceDef& def, const UvRect& rect,
-                 float origin_x, float origin_y, float origin_z) {
+                 const ChunkSnapshot& snapshot, int block_x, int block_y,
+                 int block_z) {
     const std::uint16_t base = static_cast<std::uint16_t>(submesh.vertex_count());
+    const int axis = def.normal[0] != 0.0f ? 0 : (def.normal[1] != 0.0f ? 1 : 2);
+    const int t1 = (axis + 1) % 3;
+    const int t2 = (axis + 2) % 3;
+    const float shade = face_shade(def.face);
+    int ao[4] = {};
+
     for (int i = 0; i < 4; ++i) {
-        submesh.positions.push_back(origin_x + def.corners[i][0]);
-        submesh.positions.push_back(origin_y + def.corners[i][1]);
-        submesh.positions.push_back(origin_z + def.corners[i][2]);
+        submesh.positions.push_back(static_cast<float>(block_x) + def.corners[i][0]);
+        submesh.positions.push_back(static_cast<float>(block_y) + def.corners[i][1]);
+        submesh.positions.push_back(static_cast<float>(block_z) + def.corners[i][2]);
         submesh.normals.push_back(def.normal[0]);
         submesh.normals.push_back(def.normal[1]);
         submesh.normals.push_back(def.normal[2]);
         submesh.texcoords.push_back(rect.u0 + def.uv[i][0] * (rect.u1 - rect.u0));
         submesh.texcoords.push_back(rect.v0 + def.uv[i][1] * (rect.v1 - rect.v0));
+        ao[i] = vertex_ao_level(snapshot, block_x, block_y, block_z, def, i, t1, t2);
+        const float brightness = shade * kAoBrightness[ao[i]];
+        const auto gray = static_cast<std::uint8_t>(brightness * 255.0f + 0.5f);
+        submesh.colors.push_back(gray);
+        submesh.colors.push_back(gray);
+        submesh.colors.push_back(gray);
+        submesh.colors.push_back(255u);
     }
-    const std::uint16_t indices[6] = {base,
-                                      static_cast<std::uint16_t>(base + 1u),
-                                      static_cast<std::uint16_t>(base + 2u),
-                                      base,
-                                      static_cast<std::uint16_t>(base + 2u),
-                                      static_cast<std::uint16_t>(base + 3u)};
+
+    // Anisotropy fix: run the quad diagonal between the two brighter
+    // opposing corners so interpolated AO doesn't form a visible crease.
+    // Corners pair diagonally as (0,2) and (1,3).
+    const std::uint16_t b1 = static_cast<std::uint16_t>(base + 1u);
+    const std::uint16_t b2 = static_cast<std::uint16_t>(base + 2u);
+    const std::uint16_t b3 = static_cast<std::uint16_t>(base + 3u);
+    std::uint16_t indices[6];
+    if (ao[0] + ao[2] > ao[1] + ao[3]) {
+        indices[0] = base; indices[1] = b1; indices[2] = b3;
+        indices[3] = b1;   indices[4] = b2; indices[5] = b3;
+    } else {
+        indices[0] = base; indices[1] = b1; indices[2] = b2;
+        indices[3] = base; indices[4] = b2; indices[5] = b3;
+    }
     submesh.indices.insert(submesh.indices.end(), indices, indices + 6);
 }
 
@@ -109,10 +179,23 @@ ChunkMeshData build_chunk_mesh(const ChunkSnapshot& snapshot,
     const std::size_t limit = sanitized_vertex_limit(options.max_vertices_per_submesh);
 
     ChunkMeshData result;
-    SubMeshData current;
+    SubMeshData current_opaque;
+    SubMeshData current_transparent;
 
     const int origin_x = chunk_origin_coord(snapshot.center.x);
     const int origin_z = chunk_origin_coord(snapshot.center.z);
+
+    const auto flush = [&](SubMeshData& current, bool transparent) {
+        if (current.indices.empty()) {
+            return;
+        }
+        if (transparent) {
+            result.transparent_submeshes.push_back(std::move(current));
+        } else {
+            result.submeshes.push_back(std::move(current));
+        }
+        current = SubMeshData{};
+    };
 
     for (int y = 0; y < kChunkHeight; ++y) {
         for (int z = 0; z < kChunkDepth; ++z) {
@@ -124,6 +207,11 @@ ChunkMeshData build_chunk_mesh(const ChunkSnapshot& snapshot,
                 if (block == BlockType::Air) {
                     continue;
                 }
+                // Transparent blocks (water, glass, fancy leaves) mesh into
+                // the blended second pass; everything opaque into pass one.
+                const bool transparent = !is_opaque(block);
+                SubMeshData& current =
+                    transparent ? current_transparent : current_opaque;
                 for (const FaceDef& def : kFaceDefs) {
                     const BlockType neighbor = snapshot.block_at_world(
                         world_x + def.dx, y + def.dy, world_z + def.dz);
@@ -131,23 +219,18 @@ ChunkMeshData build_chunk_mesh(const ChunkSnapshot& snapshot,
                         continue;
                     }
                     if (current.vertex_count() + 4u > limit) {
-                        result.submeshes.push_back(std::move(current));
-                        current = SubMeshData{};
+                        flush(current, transparent);
                     }
                     const UvRect rect =
                         tile_uv_rect(tile_for_face(block, def.face));
-                    append_face(current, def, rect,
-                                origin_x + static_cast<float>(x),
-                                static_cast<float>(y),
-                                origin_z + static_cast<float>(z));
+                    append_face(current, def, rect, snapshot, world_x, y, world_z);
                 }
             }
         }
     }
 
-    if (!current.indices.empty()) {
-        result.submeshes.push_back(std::move(current));
-    }
+    flush(current_opaque, false);
+    flush(current_transparent, true);
     return result;
 }
 

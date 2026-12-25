@@ -5,14 +5,23 @@ built toward a reusable engine layer in `engine/` (independent of `game/`) plus 
 `game/`. The full brief lives in [docs/PRD.md](docs/PRD.md). All names, textures, and sounds are
 original — no Mojang assets.
 
-**Status: M3 (player movement).** A walkable character in an endless seeded voxel world. Chunks
-(16 × 128 × 16) generate and mesh on worker threads around you, upload on the main thread, and
-unload out of radius so memory stays bounded. The player is a 0.6 × 1.8 × 0.6 box with gravity,
+**Status: M6 (polish) — all milestones M0–M6 complete.** You can break and place blocks in an
+endless seeded voxel world, and your world survives a restart. Terrain grows trees and hides cave
+tunnels; water, glass, and leaves are transparent; faces are shaded per direction with baked
+ambient occlusion; and break/place/footstep sounds are synthesized procedurally (no audio assets).
+Chunks (16 × 128 × 16) generate and mesh on worker threads around you, upload on the main thread,
+and unload out of radius so memory stays bounded. The player is a 0.6 × 1.8 × 0.6 box with gravity,
 jumping, and sprinting, collided against the voxel grid at a fixed 60 Hz physics step — including
-across chunk borders — so there is no falling or clipping through blocks. Terrain is a
-FastNoiseLite heightmap: grass, dirt, and stone, with sand beaches and water below sea level 48
-(the seed is fixed at 1337 for now; choosing it in a menu arrives in M5). Only frustum-visible
-chunks are drawn. Block editing arrives in M4, saving/menus in M5.
+across chunk borders — so there is no falling or clipping through blocks. Aim with the crosshair:
+the targeted block within 6 blocks is highlighted, left click breaks it, right click places the
+hotbar's selected block against the highlighted face (never inside your own box), and edits at chunk
+borders remesh both chunks. Terrain is a FastNoiseLite heightmap: grass, dirt, and stone, with sand
+beaches and water below sea level 48 (choose the seed on the title menu). Only frustum-visible
+chunks are drawn. Esc opens the pause menu (Resume / Save /
+Save & Title, plus render-distance, mouse-sensitivity, and FOV settings); the title menu starts a
+new world from an entered name + seed or continues the saved one. Saves (`cubestead_save.bin` next
+to where you run the game) store the seed, name, player position, hotbar selection, settings, and
+every edited chunk — terrain itself regenerates from the seed.
 
 ## Build
 
@@ -52,39 +61,58 @@ ctest --test-dir build
 > app. Configure with `cmake -B build -DCUBESTEAD_BUILD_APP=OFF` to build and test only the
 > platform-independent engine code and tests. Leave the option at its default (`ON`) for normal play.
 
-## Controls (free camera)
+## Controls
 
 You spawn standing on the terrain near the origin looking north. Chunks stream in around you
 (render radius 4 chunks, i.e. 9 × 9) and unload behind you as you walk — new terrain appears at
 the edges instead of the view freezing. Physics steps at a fixed 60 Hz regardless of framerate.
 The HUD shows the FPS, meshed/wanted chunk counts, drawn (frustum-culled) chunks, total faces,
-in-flight jobs, and your position/speed/grounded state. (The old free-fly camera is retired for
-now; creative flight is a later P2 extra.)
+in-flight jobs, and your position/speed/grounded state. The targeted block within 6 blocks is
+wireframe-highlighted around the centre crosshair, and the 9-slot hotbar sits at the bottom centre
+with the selected slot outlined and its block name shown above. The HUD also counts edited chunks
+and marks unsaved edits with `*unsaved`. Esc opens the pause menu instead of quitting; saving is
+explicit there (Save / Save & Title), with a safety net that auto-saves if you close the window
+with unsaved edits. (The old free-fly camera is retired
+for now; creative flight is a later P2 extra.)
 
 | Input | Action |
 | --- | --- |
 | Mouse | Look around (cursor captured) |
 | `W` / `A` / `S` / `D` | Walk forward / left / back / right |
 | `Space` | Jump |
-| `Q` | Fly down |
 | Left `Shift` | Sprint (1.8× speed) |
-| `Esc` or window close button | Quit |
+| Left mouse button | Break the highlighted block |
+| Right mouse button | Place the selected block against the highlighted face |
+| `1`–`9` | Select hotbar slot 1–9 |
+| Mouse wheel | Cycle the hotbar selection (wraps around) |
+| `Esc` | Pause menu (in game) / quit (on the title menu) |
+| Window close button | Quit (auto-saves unsaved edits) |
 
 ## Layout
 
 - `engine/` — reusable, game-independent code: `window` (RAII raylib window), `free_camera`
   (yaw/pitch free-fly camera), `fps_counter` (smoothed FPS for the HUD), `vec3` (small vector maths),
-  `job_system` (thread pool with futures), and `frustum` (camera frustum planes for culling).
+  `job_system` (thread pool with futures), `frustum` (camera frustum planes for culling), and
+  `voxel_raycast` (DDA grid traversal for targeting blocks).
 - `game/` — Cubestead itself, built as the platform-independent `cubestead_game` library plus the
   app-only raylib glue: `block` (block types/properties), `chunk` (16 × 128 × 16 block storage and
   world/chunk coordinate conversion), `atlas` (procedural 128 × 128 placeholder atlas: eleven
-  16 × 16 tiles in a 4 × 4 padded grid), `chunk_mesher` (pure face-culled mesh builder, split before
-  raylib's 65,536-vertex limit), `chunk_snapshot` (centre chunk + neighbour halo, the mesher input),
-  `worldgen` (seeded FastNoiseLite heightmap terrain), `world` (loaded-chunk store), `chunk_streamer`
-  (coordinates worker generation/meshing around the player and bounds memory by unloading far
-  chunks), `player` (fixed-step character controller: gravity, jumping, sprinting, and axis-separated AABB collision against the voxel world), `sample_chunk` (the handcrafted M1 demo chunk, now only a mesher test fixture),
-  `world_renderer` (shared atlas texture/material, per-chunk GPU meshes, frustum-culled draws — app
-  build only), and `main.cpp`. Player, UI, and saves will join them.
+  16 × 16 tiles in a 4 × 4 padded grid), `chunk_mesher` (pure face-culled mesh builder — per-face shading and ambient occlusion baked into
+  vertex colours, transparent blocks split into a second pass, submeshes split before raylib's
+  65,536-vertex limit), `chunk_snapshot` (centre chunk + neighbour halo, the mesher input),
+  `worldgen` (seeded FastNoiseLite heightmap terrain with cave worms and hashed tree placement),
+  `world` (loaded-chunk store), `chunk_streamer`
+  (coordinates worker generation/meshing around the player, remeshes edited chunks, replays
+  edited-chunk overlays when chunks regenerate, and bounds memory by unloading far chunks), `player` (fixed-step character controller: gravity, jumping, sprinting, and axis-separated AABB collision against the voxel world), `editing` (6-block DDA targeting from the
+  eye, break/place rules including no-placing-inside-the-player, and which chunks an edit affects),
+  `hotbar` (the 9-slot block picker for keys 1–9 and the mouse wheel), `save` (the binary world
+  save: name, seed, player transform, hotbar slot, settings, and every edited chunk — the format
+  is documented in the header), `sfx` (procedural break/place/footstep sounds as filtered-noise
+  bursts — app build only), `sample_chunk` (the handcrafted M1 demo chunk, now only a mesher test fixture),
+  `world_renderer` (shared atlas texture/material, per-chunk GPU meshes, frustum-culled draws in an
+  opaque pass plus a blended, back-to-front transparent pass — app build only), and `main.cpp`
+  (title/pause menus, settings, and the state machine tying it
+  together).
 - `tests/` — doctest unit tests for the engine and game logic (`ctest`).
 - `docs/PRD.md` — product requirements and milestone plan.
 

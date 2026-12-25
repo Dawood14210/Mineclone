@@ -52,9 +52,10 @@ struct BlockProps {
         case BlockType::Log:
             return BlockProps{true, true, "log"};
         case BlockType::Leaves:
-            // Placeholder art is a solid speckle, so leaves cull like an
-            // opaque block. Fancy (see-through) leaves are a P1/M6 concern.
-            return BlockProps{true, true, "leaves"};
+            // Transparent for face culling (M6 "fancy" leaves: the atlas
+            // tile has see-through holes, and same-type culling keeps the
+            // face count sane). Solid for collision.
+            return BlockProps{false, true, "leaves"};
         case BlockType::Planks:
             return BlockProps{true, true, "planks"};
         case BlockType::Glass:

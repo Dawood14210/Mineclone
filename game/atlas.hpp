@@ -112,8 +112,10 @@ struct AtlasPixels {
 };
 
 // Generates the placeholder atlas. Deterministic: the same input (there is
-// none) always produces byte-identical pixels. All alpha values are 255 for
-// now (water/glass transparency is P1 work).
+// none) always produces byte-identical pixels. Most tiles are fully
+// opaque; three use alpha for the M6 transparent pass: water (~73%),
+// glass (opaque frame, near-clear interior), and leaves (fully
+// transparent holes punched through the speckle).
 [[nodiscard]] AtlasPixels generate_placeholder_atlas();
 
 }  // namespace cubestead::game

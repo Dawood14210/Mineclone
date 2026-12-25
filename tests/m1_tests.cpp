@@ -200,7 +200,7 @@ TEST_CASE("Chunk storage: set/get, bounds, and world-space access") {
 TEST_CASE("Block properties") {
     CHECK(is_opaque(BlockType::Grass));
     CHECK(is_opaque(BlockType::Stone));
-    CHECK(is_opaque(BlockType::Leaves));
+    CHECK_FALSE(is_opaque(BlockType::Leaves));  // M6 fancy leaves
     CHECK_FALSE(is_opaque(BlockType::Water));
     CHECK_FALSE(is_opaque(BlockType::Glass));
     CHECK_FALSE(is_opaque(BlockType::Air));
@@ -227,7 +227,8 @@ TEST_CASE("face_visible culling rules") {
     CHECK_FALSE(face_visible(B::Air, B::Air));         // air has no faces
     CHECK_FALSE(face_visible(B::Air, B::Stone));
     CHECK(face_visible(B::Leaves, B::Air));
-    CHECK_FALSE(face_visible(B::Grass, B::Leaves));    // opaque placeholder leaves
+    CHECK(face_visible(B::Grass, B::Leaves));          // vs transparent leaves (M6)
+    CHECK_FALSE(face_visible(B::Leaves, B::Leaves));   // same transparent type
 }
 
 TEST_CASE("Mesher: empty chunk produces no geometry") {
@@ -445,7 +446,7 @@ TEST_CASE("Mesher: vertices are in world space for negative chunks") {
     CHECK(is_near(hi.y, 11.0f));
 }
 
-TEST_CASE("Atlas: placeholder generation is deterministic and opaque") {
+TEST_CASE("Atlas: placeholder generation is deterministic, alpha per tile (M6)") {
     const AtlasPixels atlas = generate_placeholder_atlas();
     CHECK(atlas.width == kAtlasWidthPx);
     CHECK(atlas.height == kAtlasHeightPx);
@@ -453,9 +454,27 @@ TEST_CASE("Atlas: placeholder generation is deterministic and opaque") {
           static_cast<std::size_t>(kAtlasWidthPx) * static_cast<std::size_t>(kAtlasHeightPx) * 4u);
     CHECK(atlas.rgba == generate_placeholder_atlas().rgba);
 
-    for (std::size_t i = 3u; i < atlas.rgba.size(); i += 4u) {
-        CHECK(atlas.rgba[i] == 255u);
+    // Opaque tiles stay fully opaque (grass top centre sampled here).
+    CHECK(atlas_pixel(atlas, 16, 16)[3] == 255u);
+    // Water (tile 5: column 1, row 1) is uniformly translucent.
+    CHECK(atlas_pixel(atlas, kTileCellPx + 16, kTileCellPx + 16)[3] == 185u);
+    // Glass (tile 10: column 2, row 2): opaque frame, near-clear interior.
+    CHECK(atlas_pixel(atlas, 2 * kTileCellPx + kTilePaddingPx,
+                      2 * kTileCellPx + kTilePaddingPx)[3] == 255u);
+    CHECK(atlas_pixel(atlas, 2 * kTileCellPx + 16, 2 * kTileCellPx + 16)[3] == 35u);
+    // Leaves (tile 8: column 0, row 2) mix transparent holes with solid pixels.
+    bool saw_hole = false;
+    bool saw_solid = false;
+    for (int py = 0; py < kTileSizePx; ++py) {
+        for (int px = 0; px < kTileSizePx; ++px) {
+            const auto alpha = atlas_pixel(atlas, px + kTilePaddingPx,
+                                           2 * kTileCellPx + py + kTilePaddingPx)[3];
+            saw_hole = saw_hole || alpha == 0u;
+            saw_solid = saw_solid || alpha == 255u;
+        }
     }
+    CHECK(saw_hole);
+    CHECK(saw_solid);
 }
 
 TEST_CASE("Atlas: tile art reads correctly (grass strip, padding, distinct tiles)") {

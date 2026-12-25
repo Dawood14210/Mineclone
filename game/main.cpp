@@ -1,30 +1,63 @@
-// Cubestead - M3 entry point.
+// Cubestead - M6 entry point.
 //
-// Opens a window titled "Cubestead" with a walkable player in a seeded,
-// streamed voxel world (M2): chunks generate/mesh on worker threads around
-// the player and upload on the main thread, out-of-radius chunks unload,
-// and only frustum-visible chunks draw. The player (0.6 x 1.8 x 0.6 box)
-// walks, sprints, and jumps with gravity and AABB collision against the
-// voxel grid — including across chunk borders — integrated at a fixed
-// 60 Hz step independent of render framerate. Terrain is a FastNoiseLite
-// heightmap textured with the runtime placeholder atlas (real art in P1).
+// Opens a window titled "Cubestead". The game starts on a title menu over
+// a live view of a seeded voxel world (chunks generate/mesh on worker
+// threads around the player and upload on the main thread, out-of-radius
+// chunks unload, and only frustum-visible chunks draw). The player
+// (0.6 x 1.8 x 0.6 box) walks, sprints, and jumps with gravity and AABB
+// collision against the voxel grid — including across chunk borders —
+// integrated at a fixed 60 Hz step independent of render framerate.
+// Terrain is a FastNoiseLite heightmap textured with the runtime
+// placeholder atlas (real art in P1).
+//
+// Blocks can be broken and placed (M4): edits mutate the World on the
+// main thread and invalidate the affected chunk meshes (centre chunk
+// plus border neighbours) for worker remeshing.
+//
+// Persistence & menus (M5): Esc pauses (Resume / Save / Save & Title,
+// plus render-distance, mouse-sensitivity, and FOV settings). Saving
+// stores the seed, world name, player transform, hotbar selection,
+// settings, and every edited chunk, so quitting and reloading restores
+// edits and position exactly (see save.hpp). The title menu starts a new
+// world from an entered name+seed, or continues the saved world.
+//
+// Polish (M6): trees and caves in the world generator, transparent
+// water/glass/leaves drawn in a blended second pass, per-face shading
+// plus ambient occlusion baked into vertex colours by the mesher, and
+// procedural break/place/footstep sounds (see sfx.hpp).
 //
 // Controls: mouse look, WASD walk, Space jump, Left Shift sprint,
-// Esc (or the window close button) quits. (The M0-M2 free-fly camera is
-// retired for now; creative flight is a P2 feature.)
+// Left Click break / Right Click place (within 6 blocks; the targeted
+// block is wireframe-highlighted and the crosshair marks screen centre),
+// 1-9 or mouse wheel picks the block to place from the 9-slot hotbar,
+// Esc pauses, Esc on the title menu (or the window close button) quits.
+// (The M0-M2 free-fly camera is retired for now; creative flight is a
+// P2 feature.)
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <string>
+#include <system_error>
 #include <utility>
 
 #include <raylib.h>
 
+#include "block.hpp"
 #include "chunk.hpp"
 #include "chunk_streamer.hpp"
+#include "editing.hpp"
 #include "fps_counter.hpp"
 #include "frustum.hpp"
+#include "hotbar.hpp"
 #include "player.hpp"
+#include "save.hpp"
+#include "sfx.hpp"
 #include "vec3.hpp"
 #include "window.hpp"
 #include "world_renderer.hpp"
@@ -34,23 +67,44 @@ namespace {
 
 using cubestead::engine::FpsCounter;
 using cubestead::engine::Frustum;
+using cubestead::engine::RaycastHit;
 using cubestead::engine::Vec3;
 using cubestead::engine::Window;
 using cubestead::engine::WindowConfig;
+using cubestead::game::BlockEditResult;
 using cubestead::game::ChunkCoord;
 using cubestead::game::ChunkStreamer;
+using cubestead::game::GameSettings;
+using cubestead::game::Hotbar;
 using cubestead::game::Player;
 using cubestead::game::PlayerInput;
+using cubestead::game::SaveData;
+using cubestead::game::SoundBank;
 using cubestead::game::WorldGenParams;
 using cubestead::game::WorldGenerator;
 using cubestead::game::WorldRenderer;
+using cubestead::game::affected_chunks;
+using cubestead::game::block_name;
+using cubestead::game::break_block;
+using cubestead::game::kHotbarSlotCount;
+using cubestead::game::load_game;
+using cubestead::game::place_block;
+using cubestead::game::raycast_from_eye;
+using cubestead::game::save_game;
 
-constexpr float kMouseSensitivity = 0.15f;  // degrees per pixel of mouse movement
-constexpr float kMaxDeltaSeconds = 0.1f;    // ignore huge hitches (e.g. dragging)
+constexpr float kMaxDeltaSeconds = 0.1f;  // ignore huge hitches (e.g. dragging)
 constexpr int kMaxPhysicsStepsPerFrame = 5;  // drop backlog instead of spiralling
 // A sky-blue clear colour and off-white HUD text, as literal RGBA.
 constexpr Color kSkyColor{102, 191, 255, 255};
 constexpr Color kTextColor{245, 245, 245, 255};
+constexpr Color kDimTextColor{170, 175, 185, 255};
+// Single save slot in the working directory.
+const std::filesystem::path kSavePath = "cubestead_save.bin";
+
+enum class AppState { Title, Playing, Paused };
+enum class TextField { None, WorldName, Seed };
+enum class TitleAction { None, Play, Continue, Quit };
+enum class PauseAction { None, Resume, Save, SaveAndTitle };
 
 // Converts our platform-independent player look to raylib's Camera3D.
 // target = eye + forward (raylib cameras look at their target).
@@ -83,6 +137,380 @@ constexpr Color kTextColor{245, 245, 245, 255};
                       cubestead::game::world_to_chunk_coord(static_cast<int>(pos.z))};
 }
 
+[[nodiscard]] WorldGenParams make_params(int seed) {
+    WorldGenParams params{};
+    params.seed = seed;
+    return params;
+}
+
+[[nodiscard]] Vec3 spawn_position(int seed) {
+    const WorldGenerator preview(make_params(seed));
+    // Prefer a spawn column with no tree trunk within 2 blocks, so the
+    // player never starts inside a trunk or canopy.
+    constexpr int kOffsets[][2] = {{0, 0},  {2, 0},  {-2, 0}, {0, 2},  {0, -2},
+                                   {2, 2},  {-2, -2}, {4, 0},  {0, 4},  {-4, 0},
+                                   {0, -4}, {4, 4},   {-4, -4}};
+    for (const auto& offset : kOffsets) {
+        const int cx = 8 + offset[0];
+        const int cz = 8 + offset[1];
+        bool clear = true;
+        for (int dz = -2; dz <= 2 && clear; ++dz) {
+            for (int dx = -2; dx <= 2; ++dx) {
+                if (preview.is_tree_trunk(cx + dx, cz + dz)) {
+                    clear = false;
+                    break;
+                }
+            }
+        }
+        if (clear) {
+            const float feet_y =
+                static_cast<float>(preview.terrain_height(cx, cz) + 1) + 0.5f;
+            return Vec3{static_cast<float>(cx) + 0.5f, feet_y,
+                        static_cast<float>(cz) + 0.5f};
+        }
+    }
+    const float feet_y = static_cast<float>(preview.terrain_height(8, 8) + 1) + 0.5f;
+    return Vec3{8.5f, feet_y, 8.5f};
+}
+
+[[nodiscard]] Player make_player(int seed, const std::optional<SaveData>& load_data) {
+    if (load_data) {
+        return Player(load_data->player_position, load_data->yaw_degrees,
+                      load_data->pitch_degrees);
+    }
+    return Player(spawn_position(seed), /*yaw=*/0.0f, /*pitch=*/-15.0f);
+}
+
+// Parses the seed text field. Anything that is not exactly one int32
+// (empty, junk, overflow) falls back to the default seed 1337.
+[[nodiscard]] int parse_seed(const std::string& text) noexcept {
+    int value = 1337;
+    const char* begin = text.data();
+    const char* end = text.data() + text.size();
+    const std::from_chars_result result = std::from_chars(begin, end, value);
+    return (result.ec == std::errc() && result.ptr == end) ? value : 1337;
+}
+
+// One live world session: GPU renderer, streamer (workers + World),
+// player, and hotbar. Declaration order is reverse destruction order:
+// the streamer (worker threads) dies first, then the renderer unloads
+// its GPU meshes while the window is still open.
+struct Session {
+    Session(int seed_value, const std::optional<SaveData>& load_data,
+            const GameSettings& settings);
+
+    WorldRenderer renderer;
+    ChunkStreamer streamer;
+    Player player;
+    Hotbar hotbar;
+    int seed = 1337;
+    std::string world_name = "My World";
+    bool unsaved_edits = false;
+};
+
+Session::Session(int seed_value, const std::optional<SaveData>& load_data,
+                 const GameSettings& settings)
+    : streamer(make_params(seed_value), settings.render_radius),
+      player(make_player(seed_value, load_data)),
+      seed(seed_value) {
+    if (load_data) {
+        world_name = load_data->world_name;
+        streamer.set_edited_chunks(load_data->edited_chunks);
+        hotbar.select(load_data->hotbar_index);
+    }
+    player.set_fov_degrees(settings.fov_degrees);
+
+    // Prime the spawn neighbourhood synchronously so the first physics
+    // steps have ground underfoot instead of falling through unloaded
+    // chunks (edited overlays applied). Streamer jobs for these coords
+    // later supply/refresh the meshes.
+    const ChunkCoord focus = focus_chunk(player);
+    for (int dz = -1; dz <= 1; ++dz) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            streamer.ensure_chunk_loaded(ChunkCoord{focus.x + dx, focus.z + dz});
+        }
+    }
+}
+
+// ---- immediate-mode menu widgets (draw + hit-test in one call) ----
+
+bool draw_button(const char* label, const Rectangle& rect, int font_size = 20) {
+    const bool hover = CheckCollisionPointRec(GetMousePosition(), rect);
+    DrawRectangleRec(rect, hover ? Color{92, 132, 205, 255}
+                                 : Color{48, 68, 110, 240});
+    DrawRectangleLinesEx(rect, 2.0f, Color{220, 232, 255, 255});
+    const int text_width = MeasureText(label, font_size);
+    DrawText(label, static_cast<int>(rect.x + (rect.width - text_width) / 2.0f),
+             static_cast<int>(rect.y + (rect.height - font_size) / 2.0f), font_size,
+             kTextColor);
+    return hover && IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+}
+
+void draw_panel(const Rectangle& rect) {
+    DrawRectangleRec(rect, Color{12, 14, 20, 210});
+    DrawRectangleLinesEx(rect, 2.0f, Color{140, 160, 200, 255});
+}
+
+void draw_text_field(const Rectangle& rect, const std::string& text, bool focused,
+                     const char* placeholder) {
+    DrawRectangleRec(rect, Color{22, 24, 31, 235});
+    DrawRectangleLinesEx(rect, focused ? 3.0f : 2.0f,
+                         focused ? Color{255, 255, 255, 255}
+                                 : Color{130, 140, 160, 255});
+    const bool empty = text.empty();
+    const char* shown = empty ? placeholder : text.c_str();
+    DrawText(shown, static_cast<int>(rect.x) + 10,
+             static_cast<int>(rect.y + (rect.height - 20.0f) / 2.0f), 20,
+             empty ? kDimTextColor : kTextColor);
+    if (focused) {
+        const int text_width = MeasureText(text.c_str(), 20);
+        DrawRectangle(static_cast<int>(rect.x) + 12 + text_width,
+                      static_cast<int>(rect.y) + 7, 2,
+                      static_cast<int>(rect.height) - 14, kTextColor);
+    }
+}
+
+// Handles keyboard entry for the focused field (called once per frame
+// while the title menu is up).
+void handle_field_input(TextField focused, std::string& name_text,
+                        std::string& seed_text) {
+    if (focused == TextField::None) {
+        return;
+    }
+    std::string& text = focused == TextField::WorldName ? name_text : seed_text;
+    if (IsKeyPressed(KEY_BACKSPACE) && !text.empty()) {
+        text.pop_back();
+    }
+    int ch = 0;
+    while ((ch = GetCharPressed()) > 0) {
+        if (focused == TextField::WorldName) {
+            if (ch >= 32 && ch < 127 && text.size() < 24u) {
+                text.push_back(static_cast<char>(ch));
+            }
+        } else {  // Seed: optional leading '-', then digits
+            const bool digit = ch >= '0' && ch <= '9';
+            const bool minus = ch == '-' && text.empty();
+            if ((digit && text.size() < 11u) || minus) {
+                text.push_back(static_cast<char>(ch));
+            }
+        }
+    }
+}
+
+[[nodiscard]] TitleAction draw_title_ui(int width, int height,
+                                        const std::optional<SaveData>& existing_save,
+                                        std::string& name_text, std::string& seed_text,
+                                        TextField& focused_field,
+                                        const std::string& feedback) {
+    DrawRectangle(0, 0, width, height, Color{0, 0, 0, 95});
+
+    const char* title = "Cubestead";
+    const int title_width = MeasureText(title, 64);
+    DrawText(title, (width - title_width) / 2, height / 6, 64, kTextColor);
+    const char* subtitle = "A tiny voxel sandbox";
+    const int subtitle_width = MeasureText(subtitle, 20);
+    DrawText(subtitle, (width - subtitle_width) / 2, height / 6 + 76, 20,
+             kDimTextColor);
+
+    constexpr int kPanelWidth = 440;
+    constexpr int kFieldHeight = 38;
+    constexpr int kButtonHeight = 44;
+    const int panel_x = (width - kPanelWidth) / 2;
+    const int panel_y = height / 6 + 130;
+    const int fields_x = panel_x + 24;
+    const int fields_width = kPanelWidth - 48;
+
+    const bool has_save = existing_save.has_value();
+    const int panel_height = 24 + 22 + kFieldHeight + 14 + 22 + kFieldHeight + 20 +
+                             kButtonHeight + 12 + (has_save ? kButtonHeight + 12 : 0) +
+                             kButtonHeight + 24;
+    draw_panel(Rectangle{static_cast<float>(panel_x), static_cast<float>(panel_y),
+                         static_cast<float>(kPanelWidth),
+                         static_cast<float>(panel_height)});
+
+    int cursor_y = panel_y + 24;
+    DrawText("World name", fields_x, cursor_y, 18, kTextColor);
+    cursor_y += 22;
+    const Rectangle name_rect{static_cast<float>(fields_x), static_cast<float>(cursor_y),
+                              static_cast<float>(fields_width),
+                              static_cast<float>(kFieldHeight)};
+    draw_text_field(name_rect, name_text, focused_field == TextField::WorldName,
+                    "My World");
+    cursor_y += kFieldHeight + 14;
+
+    DrawText("Seed", fields_x, cursor_y, 18, kTextColor);
+    cursor_y += 22;
+    const Rectangle seed_rect{static_cast<float>(fields_x), static_cast<float>(cursor_y),
+                              static_cast<float>(fields_width),
+                              static_cast<float>(kFieldHeight)};
+    draw_text_field(seed_rect, seed_text, focused_field == TextField::Seed, "1337");
+    cursor_y += kFieldHeight + 20;
+
+    const Rectangle play_rect{static_cast<float>(fields_x), static_cast<float>(cursor_y),
+                              static_cast<float>(fields_width),
+                              static_cast<float>(kButtonHeight)};
+    const bool play_clicked = draw_button("Play", play_rect, 24);
+    cursor_y += kButtonHeight + 12;
+
+    bool continue_clicked = false;
+    if (has_save) {
+        char continue_label[96];
+        std::snprintf(continue_label, sizeof(continue_label), "Continue: %s (seed %d)",
+                      existing_save->world_name.c_str(),
+                      static_cast<int>(existing_save->seed));
+        const Rectangle continue_rect{
+            static_cast<float>(fields_x), static_cast<float>(cursor_y),
+            static_cast<float>(fields_width), static_cast<float>(kButtonHeight)};
+        continue_clicked = draw_button(continue_label, continue_rect, 20);
+        cursor_y += kButtonHeight + 12;
+    }
+
+    const Rectangle quit_rect{static_cast<float>(fields_x), static_cast<float>(cursor_y),
+                              static_cast<float>(fields_width),
+                              static_cast<float>(kButtonHeight)};
+    const bool quit_clicked = draw_button("Quit", quit_rect, 20);
+
+    // Click-to-focus for the text fields (after buttons so a button click
+    // does not also move focus).
+    if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+        const Vector2 mouse = GetMousePosition();
+        if (CheckCollisionPointRec(mouse, name_rect)) {
+            focused_field = TextField::WorldName;
+        } else if (CheckCollisionPointRec(mouse, seed_rect)) {
+            focused_field = TextField::Seed;
+        } else {
+            focused_field = TextField::None;
+        }
+    }
+
+    if (!feedback.empty()) {
+        const int feedback_width = MeasureText(feedback.c_str(), 18);
+        DrawText(feedback.c_str(), (width - feedback_width) / 2,
+                 panel_y + panel_height + 14, 18, kTextColor);
+    }
+    const char* hint = "Esc quit  -  WASD walk  -  Space jump  -  LMB break / RMB place";
+    const int hint_width = MeasureText(hint, 16);
+    DrawText(hint, (width - hint_width) / 2, height - 32, 16, kDimTextColor);
+
+    if (play_clicked ||
+        (focused_field != TextField::None && IsKeyPressed(KEY_ENTER))) {
+        return TitleAction::Play;
+    }
+    if (continue_clicked) {
+        return TitleAction::Continue;
+    }
+    if (quit_clicked) {
+        return TitleAction::Quit;
+    }
+    return TitleAction::None;
+}
+
+[[nodiscard]] PauseAction draw_pause_ui(int width, int height, const Session& session,
+                                        GameSettings& settings,
+                                        const std::string& feedback) {
+    DrawRectangle(0, 0, width, height, Color{0, 0, 0, 130});
+
+    constexpr int kPanelWidth = 480;
+    constexpr int kButtonHeight = 42;
+    const int panel_x = (width - kPanelWidth) / 2;
+    const int panel_y = (height - 430) / 2;
+    draw_panel(Rectangle{static_cast<float>(panel_x), static_cast<float>(panel_y),
+                         static_cast<float>(kPanelWidth), 430.0f});
+
+    const int fields_x = panel_x + 28;
+    const int fields_width = kPanelWidth - 56;
+    int cursor_y = panel_y + 22;
+
+    DrawText("Paused", fields_x, cursor_y, 36, kTextColor);
+    cursor_y += 50;
+    char info_text[128];
+    std::snprintf(info_text, sizeof(info_text), "%s  (seed %d)%s",
+                  session.world_name.c_str(), session.seed,
+                  session.unsaved_edits ? "  -  unsaved changes" : "");
+    DrawText(info_text, fields_x, cursor_y, 18, kDimTextColor);
+    cursor_y += 34;
+
+    PauseAction action = PauseAction::None;
+    const auto action_button = [&](const char* label, int font_size) {
+        const Rectangle rect{static_cast<float>(fields_x),
+                             static_cast<float>(cursor_y),
+                             static_cast<float>(fields_width),
+                             static_cast<float>(kButtonHeight)};
+        const bool clicked = draw_button(label, rect, font_size);
+        cursor_y += kButtonHeight + 10;
+        return clicked;
+    };
+    if (action_button("Resume", 22)) {
+        action = PauseAction::Resume;
+    }
+    if (action_button("Save", 20)) {
+        action = PauseAction::Save;
+    }
+    if (action_button("Save & Title", 20)) {
+        action = PauseAction::SaveAndTitle;
+    }
+    cursor_y += 8;
+
+    // Settings steppers: label left, [-] value [+] right-aligned.
+    const auto stepper = [&](const char* label, const std::string& value) {
+        DrawText(label, fields_x, cursor_y + 8, 20, kTextColor);
+        const int value_width = MeasureText(value.c_str(), 20);
+        const int right_edge = fields_x + fields_width;
+        DrawText(value.c_str(), right_edge - 64 - value_width, cursor_y + 8, 20,
+                 kTextColor);
+        const Rectangle minus_rect{static_cast<float>(right_edge - 56),
+                                   static_cast<float>(cursor_y), 26.0f, 36.0f};
+        const Rectangle plus_rect{static_cast<float>(right_edge - 26),
+                                  static_cast<float>(cursor_y), 26.0f, 36.0f};
+        const bool minus = draw_button("-", minus_rect, 22);
+        const bool plus = draw_button("+", plus_rect, 22);
+        cursor_y += 48;
+        return std::pair<bool, bool>{minus, plus};
+    };
+
+    char value_text[32];
+    std::snprintf(value_text, sizeof(value_text), "%d", settings.render_radius);
+    const auto radius_clicks =
+        stepper("Render distance", value_text);
+    if (radius_clicks.first && settings.render_radius > 1) {
+        --settings.render_radius;
+    }
+    if (radius_clicks.second && settings.render_radius < 8) {
+        ++settings.render_radius;
+    }
+
+    std::snprintf(value_text, sizeof(value_text), "%.2f", settings.mouse_sensitivity);
+    const auto sensitivity_clicks =
+        stepper("Mouse sensitivity", value_text);
+    if (sensitivity_clicks.first && settings.mouse_sensitivity > 0.05f) {
+        settings.mouse_sensitivity -= 0.05f;
+    }
+    if (sensitivity_clicks.second && settings.mouse_sensitivity < 0.60f) {
+        settings.mouse_sensitivity += 0.05f;
+    }
+
+    std::snprintf(value_text, sizeof(value_text), "%d",
+                  static_cast<int>(settings.fov_degrees));
+    const auto fov_clicks = stepper("Field of view", value_text);
+    if (fov_clicks.first && settings.fov_degrees > 50.0f) {
+        settings.fov_degrees -= 5.0f;
+    }
+    if (fov_clicks.second && settings.fov_degrees < 120.0f) {
+        settings.fov_degrees += 5.0f;
+    }
+
+    if (!feedback.empty()) {
+        const int feedback_width = MeasureText(feedback.c_str(), 18);
+        DrawText(feedback.c_str(), (width - feedback_width) / 2,
+                 panel_y + 430 + 12, 18, kTextColor);
+    }
+    const char* hint = "Esc resume";
+    const int hint_width = MeasureText(hint, 16);
+    DrawText(hint, (width - hint_width) / 2, height - 32, 16, kDimTextColor);
+
+    return action;
+}
+
 }  // namespace
 
 int main() {
@@ -93,107 +521,326 @@ int main() {
     config.target_fps = 60;
     config.capture_cursor = true;
     Window window(config);
+    SetExitKey(0);   // Esc is ours: pause in game, quit from the title menu
+    EnableCursor();  // the game starts on the title menu
+    SoundBank sfx;   // procedural break/place/footstep sounds (M6)
 
-    // Declaration order matters for teardown (reverse destruction order):
-    // the streamer/workers die first (pure CPU data), then the renderer
-    // unloads GPU meshes while the window is still open, then the window.
-    WorldRenderer renderer;
+    GameSettings settings{};
+    std::optional<SaveData> existing_save = load_game(kSavePath);
+    if (existing_save) {
+        settings = existing_save->settings;
+    }
+    std::string name_text = existing_save ? existing_save->world_name : "My World";
+    std::string seed_text =
+        existing_save ? std::to_string(existing_save->seed) : "1337";
 
-    WorldGenParams params{};  // seed 1337, sea level 48 (PRD defaults)
-    ChunkStreamer streamer(params, /*render_radius_chunks=*/4);
-
-    // Spawn standing on the terrain near the origin, looking north.
-    const WorldGenerator preview(params);
-    const float spawn_feet_y =
-        static_cast<float>(preview.terrain_height(8, 8) + 1) + 0.5f;
-    Player player(Vec3{8.5f, spawn_feet_y, 8.5f}, /*yaw=*/0.0f, /*pitch=*/-15.0f);
+    // Backdrop world behind the title menu (seed follows the save, if any;
+    // Continue replaces it with the loaded session).
+    std::unique_ptr<Session> session = std::make_unique<Session>(
+        existing_save ? static_cast<int>(existing_save->seed) : 1337, std::nullopt,
+        settings);
     FpsCounter fps;
 
-    // Prime the spawn neighbourhood synchronously so the first physics
-    // steps have ground underfoot instead of falling through unloaded
-    // chunks. Streamer jobs for these coords later regenerate identical
-    // block data (same seed) and supply the meshes.
-    {
-        const ChunkCoord spawn_focus = focus_chunk(player);
-        for (int dz = -1; dz <= 1; ++dz) {
-            for (int dx = -1; dx <= 1; ++dx) {
-                streamer.world().ensure_chunk(
-                    ChunkCoord{spawn_focus.x + dx, spawn_focus.z + dz});
-            }
-        }
-    }
-
-    const std::size_t wanted_chunks =
-        static_cast<std::size_t>((2 * streamer.render_radius() + 1) *
-                                 (2 * streamer.render_radius() + 1));
-
+    AppState state = AppState::Title;
+    TextField focused_field = TextField::None;
     float physics_accumulator = 0.0f;
+    Vec3 last_feet{};           // for footstep distance tracking
+    float step_distance = 0.0f;
+    std::optional<RaycastHit> current_target;
+    std::string feedback_text;
+    bool quit = false;
 
-    while (!window.should_close()) {
-        const float delta = std::min(GetFrameTime(), kMaxDeltaSeconds);
-
-        const Vector2 mouse = GetMouseDelta();
-        player.add_rotation(mouse.x * kMouseSensitivity,
-                            -mouse.y * kMouseSensitivity);
-
-        // Fixed-step physics: advance the simulation in 1/60 s steps
-        // regardless of render framerate (capped per frame; excess time is
-        // dropped rather than spiralling after a hitch).
-        const PlayerInput input = read_input();
-        physics_accumulator += delta;
-        int steps = 0;
-        while (physics_accumulator >= Player::kFixedStep &&
-               steps < kMaxPhysicsStepsPerFrame) {
-            player.step(Player::kFixedStep, input, streamer.world());
-            physics_accumulator -= Player::kFixedStep;
-            ++steps;
-        }
-        if (steps == kMaxPhysicsStepsPerFrame) {
-            physics_accumulator = 0.0f;
-        }
-        fps.add_frame(delta);
-
-        // Stream chunks around the player: submit missing work, free the
-        // GPU meshes of evicted chunks, upload whatever workers finished.
-        cubestead::game::StreamerUpdate streamed = streamer.update(focus_chunk(player));
+    const auto service_streamer = [&session]() {
+        cubestead::game::StreamerUpdate streamed =
+            session->streamer.update(focus_chunk(session->player));
         for (const ChunkCoord coord : streamed.unloaded) {
-            renderer.remove_chunk(coord);
+            session->renderer.remove_chunk(coord);
         }
         for (auto& harvested : streamed.ready) {
-            renderer.upload_chunk(harvested.coord, std::move(harvested.mesh));
+            session->renderer.upload_chunk(harvested.coord, std::move(harvested.mesh));
+        }
+    };
+
+    const auto save_session = [&]() -> bool {
+        SaveData data;
+        data.world_name = session->world_name;
+        data.seed = session->seed;
+        data.player_position = session->player.position();
+        data.yaw_degrees = session->player.yaw_degrees();
+        data.pitch_degrees = session->player.pitch_degrees();
+        data.hotbar_index =
+            static_cast<unsigned int>(session->hotbar.selected_index());
+        data.settings = settings;
+        data.edited_chunks = session->streamer.edited_chunks();
+        if (!save_game(kSavePath, data)) {
+            return false;
+        }
+        existing_save = std::move(data);
+        session->unsaved_edits = false;
+        return true;
+    };
+
+    const auto enter_playing = [&]() {
+        state = AppState::Playing;
+        physics_accumulator = 0.0f;
+        last_feet = session->player.position();
+        step_distance = 0.0f;
+        feedback_text.clear();
+        DisableCursor();
+    };
+
+    while (!quit && !window.should_close()) {
+        const float delta = std::min(GetFrameTime(), kMaxDeltaSeconds);
+        fps.add_frame(delta);
+        current_target.reset();
+
+        if (state == AppState::Title) {
+            // Slow panorama behind the menu; chunks keep streaming.
+            session->player.add_rotation(delta * 3.0f, 0.0f);
+            service_streamer();
+            handle_field_input(focused_field, name_text, seed_text);
+            if (IsKeyPressed(KEY_ESCAPE)) {
+                quit = true;
+            }
+        } else if (state == AppState::Playing) {
+            if (IsKeyPressed(KEY_ESCAPE)) {
+                state = AppState::Paused;
+                EnableCursor();
+            } else {
+                const Vector2 mouse = GetMouseDelta();
+                session->player.add_rotation(mouse.x * settings.mouse_sensitivity,
+                                             -mouse.y * settings.mouse_sensitivity);
+
+                // Fixed-step physics: advance the simulation in 1/60 s steps
+                // regardless of render framerate (capped; excess dropped).
+                const PlayerInput input = read_input();
+                physics_accumulator += delta;
+                int steps = 0;
+                while (physics_accumulator >= Player::kFixedStep &&
+                       steps < kMaxPhysicsStepsPerFrame) {
+                    session->player.step(Player::kFixedStep, input,
+                                         session->streamer.world());
+                    physics_accumulator -= Player::kFixedStep;
+                    ++steps;
+                }
+                if (steps == kMaxPhysicsStepsPerFrame) {
+                    physics_accumulator = 0.0f;
+                }
+
+                // Footsteps: every ~2.2 blocks travelled while grounded.
+                const Vec3 feet_now = session->player.position();
+                if (session->player.on_ground()) {
+                    const float dx = feet_now.x - last_feet.x;
+                    const float dz = feet_now.z - last_feet.z;
+                    step_distance += std::sqrt(dx * dx + dz * dz);
+                    if (step_distance > 2.2f) {
+                        sfx.play_step();
+                        step_distance = 0.0f;
+                    }
+                } else {
+                    step_distance = 0.0f;
+                }
+                last_feet = feet_now;
+
+                // Block targeting + editing (M4): DDA raycast from the eye,
+                // up to kEditReach blocks. Wheel/number keys pick the block
+                // to place; left click breaks, right click places. Edits
+                // record into the persistence overlay and invalidate meshes.
+                current_target = raycast_from_eye(
+                    session->streamer.world(), session->player.eye_position(),
+                    session->player.forward());
+                const float wheel = GetMouseWheelMove();
+                if (wheel != 0.0f) {
+                    session->hotbar.select_relative(static_cast<int>(wheel));
+                }
+                for (int slot = 0; slot < static_cast<int>(kHotbarSlotCount);
+                     ++slot) {
+                    if (IsKeyPressed(KEY_ONE + slot)) {
+                        session->hotbar.select(static_cast<std::size_t>(slot));
+                    }
+                }
+                if (current_target->hit) {
+                    BlockEditResult edit;
+                    bool edit_is_break = false;
+                    if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                        edit = break_block(session->streamer.world(), *current_target);
+                        edit_is_break = true;
+                    } else if (IsMouseButtonPressed(MOUSE_BUTTON_RIGHT)) {
+                        edit = place_block(session->streamer.world(), *current_target,
+                                           session->hotbar.selected_block(),
+                                           session->player);
+                    }
+                    if (edit.changed) {
+                        if (edit_is_break) {
+                            sfx.play_break();
+                        } else {
+                            sfx.play_place();
+                        }
+                        session->streamer.record_edit(edit.chunk);
+                        session->unsaved_edits = true;
+                        for (const ChunkCoord coord :
+                             affected_chunks(edit.block_x, edit.block_z)) {
+                            session->streamer.invalidate_chunk(coord);
+                        }
+                    }
+                }
+            }
+            service_streamer();
+        } else {  // Paused: world keeps streaming behind the menu
+            session->streamer.set_render_radius(settings.render_radius);
+            session->player.set_fov_degrees(settings.fov_degrees);
+            service_streamer();
+            if (IsKeyPressed(KEY_ESCAPE)) {
+                enter_playing();
+            }
         }
 
         const float aspect = static_cast<float>(window.width()) /
                              static_cast<float>(window.height());
         const Frustum frustum = Frustum::from_camera(
-            player.eye_position(), player.forward(), player.right(), player.up(),
-            player.fov_degrees(), aspect, /*near_plane=*/0.1f, /*far_plane=*/220.0f);
+            session->player.eye_position(), session->player.forward(),
+            session->player.right(), session->player.up(),
+            session->player.fov_degrees(), aspect, /*near_plane=*/0.1f,
+            /*far_plane=*/220.0f);
 
         window.begin_frame(kSkyColor);
-        BeginMode3D(to_raylib_camera(player));
-        renderer.draw(frustum);
+        BeginMode3D(to_raylib_camera(session->player));
+        session->renderer.draw(frustum, session->player.eye_position());
+        if (current_target && current_target->hit) {
+            DrawCubeWires(Vector3{static_cast<float>(current_target->block_x) + 0.5f,
+                                  static_cast<float>(current_target->block_y) + 0.5f,
+                                  static_cast<float>(current_target->block_z) + 0.5f},
+                          1.002f, 1.002f, 1.002f, Color{25, 25, 25, 255});
+        }
         EndMode3D();
 
-        const Vec3 pos = player.position();
-        const Vec3 vel = player.velocity();
-        const float speed =
-            std::sqrt(vel.x * vel.x + vel.y * vel.y + vel.z * vel.z);
-        char stats_text[160];
-        std::snprintf(stats_text, sizeof(stats_text),
-                      "Chunks %zu/%zu drawn %zu, faces %zu, loading %zu",
-                      renderer.chunk_count(), wanted_chunks,
-                      renderer.last_drawn_count(), renderer.total_faces(),
-                      streamer.inflight_count());
-        char player_text[160];
-        std::snprintf(player_text, sizeof(player_text),
-                      "Pos %.1f %.1f %.1f  %s  speed %.1f", pos.x, pos.y, pos.z,
-                      player.on_ground() ? "grounded" : "airborne", speed);
-        DrawText(fps.format().c_str(), 12, 12, 20, kTextColor);
-        DrawText(stats_text, 12, 36, 16, kTextColor);
-        DrawText(player_text, 12, 60, 16, kTextColor);
-        DrawText("Cubestead (M3) - WASD walk, Space jump, Shift sprint, Esc quit",
-                 12, window.height() - 28, 16, kTextColor);
+        if (state == AppState::Playing) {
+            const Vec3 pos = session->player.position();
+            const Vec3 vel = session->player.velocity();
+            const float speed =
+                std::sqrt(vel.x * vel.x + vel.y * vel.y + vel.z * vel.z);
+            const int radius = session->streamer.render_radius();
+            const std::size_t wanted_chunks =
+                static_cast<std::size_t>((2 * radius + 1) * (2 * radius + 1));
+            char stats_text[192];
+            std::snprintf(stats_text, sizeof(stats_text),
+                          "Chunks %zu/%zu drawn %zu, faces %zu, loading %zu, "
+                          "edits %zu",
+                          session->renderer.chunk_count(), wanted_chunks,
+                          session->renderer.last_drawn_count(),
+                          session->renderer.total_faces(),
+                          session->streamer.inflight_count(),
+                          session->streamer.edited_chunk_count());
+            char player_text[192];
+            std::snprintf(player_text, sizeof(player_text),
+                          "Pos %.1f %.1f %.1f  %s  speed %.1f%s", pos.x, pos.y, pos.z,
+                          session->player.on_ground() ? "grounded" : "airborne",
+                          speed, session->unsaved_edits ? "  *unsaved" : "");
+            DrawText(fps.format().c_str(), 12, 12, 20, kTextColor);
+            DrawText(stats_text, 12, 36, 16, kTextColor);
+            DrawText(player_text, 12, 60, 16, kTextColor);
+
+            // Crosshair: two bars at screen centre, shadowed for contrast.
+            {
+                const int cx = window.width() / 2;
+                const int cy = window.height() / 2;
+                const Color shadow{0, 0, 0, 120};
+                DrawRectangle(cx - 7, cy - 1, 16, 3, shadow);
+                DrawRectangle(cx - 1, cy - 7, 3, 16, shadow);
+                DrawRectangle(cx - 8, cy - 2, 16, 3, kTextColor);
+                DrawRectangle(cx - 2, cy - 8, 3, 16, kTextColor);
+            }
+
+            // Hotbar: 9 slots along the bottom centre; the selected slot is
+            // outlined white and its block name shown just above.
+            {
+                constexpr int kSlotSize = 48;
+                constexpr int kSlotGap = 4;
+                const int total_width =
+                    static_cast<int>(kHotbarSlotCount) * (kSlotSize + kSlotGap) -
+                    kSlotGap;
+                const int hotbar_x = (window.width() - total_width) / 2;
+                const int hotbar_y = window.height() - 36 - kSlotSize;
+                const char* selected_name =
+                    block_name(session->hotbar.selected_block());
+                const int name_width = MeasureText(selected_name, 16);
+                DrawText(selected_name, (window.width() - name_width) / 2,
+                         hotbar_y - 22, 16, kTextColor);
+                for (std::size_t i = 0; i < kHotbarSlotCount; ++i) {
+                    const int slot_x = hotbar_x +
+                                       static_cast<int>(i) * (kSlotSize + kSlotGap);
+                    const bool selected = i == session->hotbar.selected_index();
+                    DrawRectangle(slot_x, hotbar_y, kSlotSize, kSlotSize,
+                                  Color{0, 0, 0, 90});
+                    DrawRectangleLinesEx(
+                        Rectangle{static_cast<float>(slot_x),
+                                  static_cast<float>(hotbar_y),
+                                  static_cast<float>(kSlotSize),
+                                  static_cast<float>(kSlotSize)},
+                        selected ? 3.0f : 1.0f,
+                        selected ? Color{255, 255, 255, 255}
+                                 : Color{170, 170, 170, 255});
+                    char slot_label[24];
+                    std::snprintf(slot_label, sizeof(slot_label), "%zu %s", i + 1,
+                                  block_name(session->hotbar.block_at(i)));
+                    const int label_width = MeasureText(slot_label, 10);
+                    DrawText(slot_label, slot_x + (kSlotSize - label_width) / 2,
+                             hotbar_y + kSlotSize / 2 - 5, 10, kTextColor);
+                }
+            }
+
+            DrawText("Cubestead (M5) - WASD walk, Space jump, Shift sprint, "
+                     "LMB break, RMB place, 1-9/wheel block, Esc pause",
+                     12, window.height() - 28, 16, kTextColor);
+        } else if (state == AppState::Paused) {
+            const PauseAction action = draw_pause_ui(
+                window.width(), window.height(), *session, settings, feedback_text);
+            if (action == PauseAction::Resume) {
+                enter_playing();
+            } else if (action == PauseAction::Save) {
+                feedback_text = save_session() ? "Saved." : "Save failed!";
+            } else if (action == PauseAction::SaveAndTitle) {
+                if (save_session()) {
+                    state = AppState::Title;
+                    EnableCursor();
+                    focused_field = TextField::None;
+                    name_text = session->world_name;
+                    seed_text = std::to_string(session->seed);
+                    feedback_text = "Saved.";
+                } else {
+                    feedback_text = "Save failed!";
+                }
+            }
+        } else {  // Title
+            const TitleAction action =
+                draw_title_ui(window.width(), window.height(), existing_save, name_text,
+                              seed_text, focused_field, feedback_text);
+            if (action == TitleAction::Quit) {
+                quit = true;
+            } else if (action == TitleAction::Play) {
+                const int seed = parse_seed(seed_text);
+                if (session->seed != seed) {
+                    session = std::make_unique<Session>(seed, std::nullopt, settings);
+                }
+                session->world_name = name_text.empty() ? "My World" : name_text;
+                session->streamer.set_render_radius(settings.render_radius);
+                session->player.set_fov_degrees(settings.fov_degrees);
+                enter_playing();
+            } else if (action == TitleAction::Continue && existing_save) {
+                settings = existing_save->settings;
+                session = std::make_unique<Session>(
+                    static_cast<int>(existing_save->seed), existing_save, settings);
+                name_text = session->world_name;
+                seed_text = std::to_string(session->seed);
+                enter_playing();
+            }
+        }
         window.end_frame();
     }
+
+    // Safety net: closing the window with unsaved edits still saves.
+    if (session && session->unsaved_edits) {
+        (void)save_session();
+    }
     return 0;
-}  // ~ChunkStreamer, ~WorldRenderer, ~Window unload in that order (RAII).
+}  // ~Session (streamer workers, then renderer GPU meshes), ~Window (RAII).

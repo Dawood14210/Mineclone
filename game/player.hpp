@@ -56,6 +56,11 @@ public:
     [[nodiscard]] float pitch_degrees() const noexcept { return look_.pitch_degrees(); }
     [[nodiscard]] float fov_degrees() const noexcept { return look_.fov_degrees(); }
 
+    // Sets the look field of view (settings menu).
+    void set_fov_degrees(float fov_degrees) noexcept {
+        look_.set_fov_degrees(fov_degrees);
+    }
+
     void add_rotation(float delta_yaw_degrees, float delta_pitch_degrees) noexcept {
         look_.add_rotation(delta_yaw_degrees, delta_pitch_degrees);
     }

@@ -1,5 +1,6 @@
 #include "world_renderer.hpp"
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <utility>
@@ -25,6 +26,37 @@ template <typename T>
 
 inline constexpr float kChunkWorldHeight = static_cast<float>(kChunkHeight);
 
+// Uploads `source` submeshes into `out` (static draw), counting faces.
+// Failed allocations skip their submesh (UnloadMesh tolerates the nulls).
+void upload_submeshes(const std::vector<SubMeshData>& source,
+                      std::vector<Mesh>& out, std::size_t& face_count) {
+    for (const SubMeshData& submesh : source) {
+        Mesh mesh{};
+        mesh.vertexCount = static_cast<int>(submesh.vertex_count());
+        mesh.triangleCount = static_cast<int>(submesh.face_count() * 2u);
+        mesh.vertices = copy_to_malloc(submesh.positions);
+        mesh.texcoords = copy_to_malloc(submesh.texcoords);
+        mesh.normals = copy_to_malloc(submesh.normals);
+        mesh.colors = copy_to_malloc(submesh.colors);
+        mesh.indices = copy_to_malloc(submesh.indices);
+        if (mesh.vertices == nullptr || mesh.texcoords == nullptr ||
+            mesh.normals == nullptr || mesh.colors == nullptr ||
+            mesh.indices == nullptr) {
+            UnloadMesh(mesh);
+            continue;
+        }
+        UploadMesh(&mesh, false);  // static geometry
+        face_count += submesh.face_count();
+        out.push_back(mesh);
+    }
+}
+
+void unload_meshes(const std::vector<Mesh>& meshes) {
+    for (const Mesh& mesh : meshes) {
+        UnloadMesh(mesh);  // frees the CPU arrays and the GPU buffers
+    }
+}
+
 }  // namespace
 
 WorldRenderer::WorldRenderer() {
@@ -47,9 +79,8 @@ WorldRenderer::WorldRenderer() {
 
 WorldRenderer::~WorldRenderer() {
     for (const auto& entry : chunks_) {
-        for (const Mesh& mesh : entry.second.meshes) {
-            UnloadMesh(mesh);  // frees the CPU arrays and the GPU buffers
-        }
+        unload_meshes(entry.second.meshes);
+        unload_meshes(entry.second.transparent_meshes);
     }
     UnloadMaterial(material_);
     UnloadTexture(texture_);
@@ -71,25 +102,10 @@ void WorldRenderer::upload_chunk(ChunkCoord coord, ChunkMeshData&& data) {
                      origin_z + static_cast<float>(kChunkDepth)};
 
     gpu.meshes.reserve(data.submeshes.size());
-    for (const SubMeshData& submesh : data.submeshes) {
-        Mesh mesh{};
-        mesh.vertexCount = static_cast<int>(submesh.vertex_count());
-        mesh.triangleCount = static_cast<int>(submesh.face_count() * 2u);
-        mesh.vertices = copy_to_malloc(submesh.positions);
-        mesh.texcoords = copy_to_malloc(submesh.texcoords);
-        mesh.normals = copy_to_malloc(submesh.normals);
-        mesh.indices = copy_to_malloc(submesh.indices);
-        if (mesh.vertices == nullptr || mesh.texcoords == nullptr ||
-            mesh.normals == nullptr || mesh.indices == nullptr) {
-            // Allocation failure: hand back whatever succeeded (UnloadMesh
-            // tolerates null arrays) and skip uploading this sub-mesh.
-            UnloadMesh(mesh);
-            continue;
-        }
-        UploadMesh(&mesh, false);  // static geometry
-        gpu.face_count += submesh.face_count();
-        gpu.meshes.push_back(mesh);
-    }
+    gpu.transparent_meshes.reserve(data.transparent_submeshes.size());
+    upload_submeshes(data.submeshes, gpu.meshes, gpu.face_count);
+    upload_submeshes(data.transparent_submeshes, gpu.transparent_meshes,
+                     gpu.face_count);
 
     total_faces_ += gpu.face_count;
     chunks_.emplace(coord, std::move(gpu));
@@ -100,15 +116,15 @@ bool WorldRenderer::remove_chunk(ChunkCoord coord) {
     if (it == chunks_.end()) {
         return false;
     }
-    for (const Mesh& mesh : it->second.meshes) {
-        UnloadMesh(mesh);
-    }
+    unload_meshes(it->second.meshes);
+    unload_meshes(it->second.transparent_meshes);
     total_faces_ -= it->second.face_count;
     chunks_.erase(it);
     return true;
 }
 
-void WorldRenderer::draw(const engine::Frustum& frustum) const {
+void WorldRenderer::draw(const engine::Frustum& frustum,
+                         engine::Vec3 camera_position) const {
     // Identity transform (the positional layout raymath's MatrixIdentity()
     // returns). Spelled out to avoid including raymath.h, whose definition
     // bodies trigger -Wmissing-field-initializers noise under -Wextra.
@@ -117,6 +133,12 @@ void WorldRenderer::draw(const engine::Frustum& frustum) const {
                           0.0f, 0.0f, 1.0f, 0.0f,
                           0.0f, 0.0f, 0.0f, 1.0f};
     drawn_last_frame_ = 0;
+
+    // Pass 1: opaque. Transparent chunks are collected for pass 2, where
+    // chunk-granular back-to-front sorting keeps blended overlaps mostly
+    // sane (depth testing stays on; faces within a chunk draw in mesher
+    // order, which is fine for one texture atlas).
+    std::vector<const GpuChunk*> transparent_visible;
     for (const auto& entry : chunks_) {
         const GpuChunk& gpu = entry.second;
         if (!frustum.intersects_aabb(gpu.bounds_min, gpu.bounds_max)) {
@@ -126,6 +148,32 @@ void WorldRenderer::draw(const engine::Frustum& frustum) const {
         for (const Mesh& mesh : gpu.meshes) {
             DrawMesh(mesh, material_, identity);
         }
+        if (!gpu.transparent_meshes.empty()) {
+            transparent_visible.push_back(&gpu);
+        }
+    }
+
+    if (!transparent_visible.empty()) {
+        const auto distance2 = [&camera_position](const GpuChunk* gpu) {
+            const float cx = (gpu->bounds_min.x + gpu->bounds_max.x) * 0.5f;
+            const float cy = (gpu->bounds_min.y + gpu->bounds_max.y) * 0.5f;
+            const float cz = (gpu->bounds_min.z + gpu->bounds_max.z) * 0.5f;
+            const float dx = cx - camera_position.x;
+            const float dy = cy - camera_position.y;
+            const float dz = cz - camera_position.z;
+            return dx * dx + dy * dy + dz * dz;
+        };
+        std::sort(transparent_visible.begin(), transparent_visible.end(),
+                  [&distance2](const GpuChunk* a, const GpuChunk* b) {
+                      return distance2(a) > distance2(b);  // far first
+                  });
+        BeginBlendMode(BLEND_ALPHA);
+        for (const GpuChunk* gpu : transparent_visible) {
+            for (const Mesh& mesh : gpu->transparent_meshes) {
+                DrawMesh(mesh, material_, identity);
+            }
+        }
+        EndBlendMode();
     }
 }
 

@@ -13,6 +13,14 @@
 // more sub-meshes, split on face boundaries so no quad ever straddles two
 // sub-meshes. Each face is its own 4 vertices (no sharing between faces),
 // which keeps splitting trivial: 4 vertices and 6 indices per face.
+//
+// M6 lighting, baked into per-vertex colours (the renderer's default
+// material multiplies texture by vertex colour): a per-face brightness by
+// direction (top brightest, bottom darkest) times a 4-level ambient
+// occlusion term from the blocks crowding each face corner. Faces whose
+// block is transparent (water, glass, fancy leaves) are emitted into
+// `transparent_submeshes` for the renderer's blended second pass; the
+// classic same-type culling rule keeps their counts bounded.
 
 #include <cstddef>
 #include <cstdint>
@@ -31,6 +39,8 @@ struct SubMeshData {
     std::vector<float> positions;   // 3 per vertex (world space)
     std::vector<float> normals;     // 3 per vertex (flat face normal)
     std::vector<float> texcoords;   // 2 per vertex (atlas UV)
+    std::vector<std::uint8_t> colors;    // 4 per vertex RGBA (shading x AO;
+                                         // renderer uploads as Mesh.colors)
     std::vector<std::uint16_t> indices;  // 6 per face, local to this sub-mesh
 
     [[nodiscard]] std::size_t vertex_count() const noexcept {
@@ -42,19 +52,31 @@ struct SubMeshData {
 };
 
 struct ChunkMeshData {
-    std::vector<SubMeshData> submeshes;
+    std::vector<SubMeshData> submeshes;             // opaque blocks
+    std::vector<SubMeshData> transparent_submeshes;  // water/glass/leaves
 
     [[nodiscard]] std::size_t total_vertex_count() const noexcept {
+        return count_vertices(submeshes) + count_vertices(transparent_submeshes);
+    }
+
+    [[nodiscard]] std::size_t total_face_count() const noexcept {
+        return count_faces(submeshes) + count_faces(transparent_submeshes);
+    }
+
+private:
+    [[nodiscard]] static std::size_t count_vertices(
+        const std::vector<SubMeshData>& groups) noexcept {
         std::size_t total = 0;
-        for (const SubMeshData& submesh : submeshes) {
+        for (const SubMeshData& submesh : groups) {
             total += submesh.vertex_count();
         }
         return total;
     }
 
-    [[nodiscard]] std::size_t total_face_count() const noexcept {
+    [[nodiscard]] static std::size_t count_faces(
+        const std::vector<SubMeshData>& groups) noexcept {
         std::size_t total = 0;
-        for (const SubMeshData& submesh : submeshes) {
+        for (const SubMeshData& submesh : groups) {
             total += submesh.face_count();
         }
         return total;
