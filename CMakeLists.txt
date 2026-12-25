@@ -52,17 +52,41 @@ target_link_libraries(cubestead_engine PUBLIC Threads::Threads)
 cubestead_apply_warnings(cubestead_engine)
 
 # -----------------------------------------------------------------------------
+# FastNoiseLite (single-header noise library, MIT - Jordan Peck / Auburn
+# workspace; pinned to match the copy the heightmap tuning was done against)
+# -----------------------------------------------------------------------------
+include(FetchContent)
+if(POLICY CMP0169)
+    cmake_policy(SET CMP0169 OLD)
+endif()
+FetchContent_Declare(fastnoiselite
+    GIT_REPOSITORY https://github.com/Auburn/FastNoiseLite.git
+    GIT_TAG v1.1.1
+    GIT_SHALLOW TRUE)
+FetchContent_Populate(fastnoiselite)
+
+add_library(fastnoise_lite INTERFACE)
+target_include_directories(fastnoise_lite INTERFACE
+    "${fastnoiselite_SOURCE_DIR}/Cpp")
+target_compile_features(fastnoise_lite INTERFACE cxx_std_20)
+
+# -----------------------------------------------------------------------------
 # Game library (platform independent: blocks, chunks, atlas, mesher)
 # -----------------------------------------------------------------------------
 add_library(cubestead_game STATIC
     game/atlas.cpp
     game/chunk_mesher.cpp
-    game/sample_chunk.cpp)
+    game/chunk_snapshot.cpp
+    game/chunk_streamer.cpp
+    game/sample_chunk.cpp
+    game/world.cpp
+    game/worldgen.cpp)
 add_library(cubestead::game ALIAS cubestead_game)
 
 target_include_directories(cubestead_game PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/game")
 target_compile_features(cubestead_game PUBLIC cxx_std_20)
+target_link_libraries(cubestead_game PUBLIC cubestead::engine fastnoise_lite)
 cubestead_apply_warnings(cubestead_game)
 
 # -----------------------------------------------------------------------------
@@ -120,7 +144,8 @@ if(BUILD_TESTING)
 
     add_executable(cubestead_tests
         tests/m0_tests.cpp
-        tests/m1_tests.cpp)
+        tests/m1_tests.cpp
+        tests/m2_tests.cpp)
     target_link_libraries(cubestead_tests PRIVATE
         cubestead::engine cubestead::game doctest::doctest)
     cubestead_apply_warnings(cubestead_tests)
