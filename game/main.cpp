@@ -6,7 +6,8 @@
 // chunks unload, and only frustum-visible chunks draw). The player
 // (0.6 x 1.8 x 0.6 box) walks, sprints, and jumps with gravity and AABB
 // collision against the voxel grid — including across chunk borders —
-// integrated at a fixed 60 Hz step independent of render framerate.
+// integrated at a fixed 60 Hz step independent of render framerate; the
+// rendered camera pose is interpolated between steps (see Player::render_pose).
 // Terrain is a FastNoiseLite heightmap textured with the runtime
 // placeholder atlas (real art in P1).
 //
@@ -118,16 +119,17 @@ enum class TextField { None, WorldName, Seed };
 enum class TitleAction { None, Play, Continue, Quit };
 enum class PauseAction { None, Resume, Save, SaveAndTitle };
 
-// Converts our platform-independent player look to raylib's Camera3D.
+// Converts an interpolated render pose to raylib's Camera3D.
 // target = eye + forward (raylib cameras look at their target).
-[[nodiscard]] Camera3D to_raylib_camera(const Player& player) {
+[[nodiscard]] Camera3D to_raylib_camera(const Player::RenderPose& pose,
+                                       float fov_degrees) {
     Camera3D result{};
-    const Vec3 eye = player.eye_position();
-    const Vec3 fwd = player.forward();
-    result.position = Vector3{eye.x, eye.y, eye.z};
-    result.target = Vector3{eye.x + fwd.x, eye.y + fwd.y, eye.z + fwd.z};
+    result.position = Vector3{pose.eye.x, pose.eye.y, pose.eye.z};
+    result.target = Vector3{pose.eye.x + pose.forward.x,
+                            pose.eye.y + pose.forward.y,
+                            pose.eye.z + pose.forward.z};
     result.up = Vector3{0.0f, 1.0f, 0.0f};
-    result.fovy = player.fov_degrees();
+    result.fovy = fov_degrees;
     result.projection = CAMERA_PERSPECTIVE;
     return result;
 }
@@ -663,6 +665,7 @@ int main() {
     const auto enter_playing = [&]() {
         state = AppState::Playing;
         physics_accumulator = 0.0f;
+        session->player.snap_render_state();  // no swoop after menus
         inventory_open = false;
         last_feet = session->player.position();
         step_distance = 0.0f;
@@ -674,6 +677,10 @@ int main() {
         const float delta = std::min(GetFrameTime(), kMaxDeltaSeconds);
         fps.add_frame(delta);
         current_target.reset();
+        // Render-interpolation alpha (P2): 1.0 renders the latest physics
+        // state; the Playing branch refines it to the fraction of a step
+        // accumulated past the last executed step.
+        float render_alpha = 1.0f;
 
         if (state == AppState::Title) {
             // Slow panorama behind the menu; chunks keep streaming.
@@ -713,6 +720,9 @@ int main() {
                 }
                 if (steps == kMaxPhysicsStepsPerFrame) {
                     physics_accumulator = 0.0f;
+                    render_alpha = 1.0f;  // backlog dropped: show latest
+                } else {
+                    render_alpha = physics_accumulator / Player::kFixedStep;
                 }
 
                 session->day_cycle.advance(delta);  // the sun marches on
@@ -796,17 +806,18 @@ int main() {
 
         const float aspect = static_cast<float>(window.width()) /
                              static_cast<float>(window.height());
+        const Player::RenderPose pose =
+            session->player.render_pose(render_alpha);
         const Frustum frustum = Frustum::from_camera(
-            session->player.eye_position(), session->player.forward(),
-            session->player.right(), session->player.up(),
+            pose.eye, pose.forward, pose.right, pose.up,
             session->player.fov_degrees(), aspect, /*near_plane=*/0.1f,
             /*far_plane=*/220.0f);
 
         session->renderer.set_tint(
             to_raylib_color(session->day_cycle.sun_tint()));
         window.begin_frame(to_raylib_color(session->day_cycle.sky_color()));
-        BeginMode3D(to_raylib_camera(session->player));
-        session->renderer.draw(frustum, session->player.eye_position());
+        BeginMode3D(to_raylib_camera(pose, session->player.fov_degrees()));
+        session->renderer.draw(frustum, pose.eye);
         if (current_target && current_target->hit) {
             DrawCubeWires(Vector3{static_cast<float>(current_target->block_x) + 0.5f,
                                   static_cast<float>(current_target->block_y) + 0.5f,

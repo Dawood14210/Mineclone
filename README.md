@@ -18,7 +18,8 @@ slowly in water and hold Space to swim up (and out onto a 1-block shore). The su
 saved with the world, and the HUD shows a clock). Glowstone (hotbar slot 9, or assign it
 via E) is a light source: place it to light caves and rooms — sky light and lamplight both
 flood-fill through the world, so shaded areas, overhangs, and underground tunnels fall dark
-while glowstone pools brighten their surroundings.
+while glowstone pools brighten their surroundings. Movement is interpolated between the fixed 60 Hz physics steps,
+so the view glides smoothly at any refresh rate.
 Chunks (16 × 128 × 16) generate and mesh on worker threads around you, upload on the main thread,
 and unload out of radius so memory stays bounded. The player is a 0.6 × 1.8 × 0.6 box with gravity,
 jumping, and sprinting, collided against the voxel grid at a fixed 60 Hz physics step — including
@@ -75,7 +76,8 @@ ctest --test-dir build
 
 You spawn standing on the terrain near the origin looking north. Chunks stream in around you
 (render radius 4 chunks, i.e. 9 × 9) and unload behind you as you walk — new terrain appears at
-the edges instead of the view freezing. Physics steps at a fixed 60 Hz regardless of framerate.
+the edges instead of the view freezing. Physics steps at a fixed 60 Hz regardless of framerate, with the camera pose interpolated
+between steps so motion looks smooth on high-refresh displays too.
 The HUD shows the FPS, meshed/wanted chunk counts, drawn (frustum-culled) chunks, total faces,
 in-flight jobs, and your position/speed/grounded state. The targeted block within 6 blocks is
 wireframe-highlighted around the centre crosshair, and the 9-slot hotbar sits at the bottom centre
