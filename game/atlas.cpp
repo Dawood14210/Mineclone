@@ -7,6 +7,7 @@ struct Rgb {
     std::uint8_t r = 0;
     std::uint8_t g = 0;
     std::uint8_t b = 0;
+    std::uint8_t a = 255;  // most art is opaque; water/glass/leaves use alpha
 };
 
 // Small integer hash: same (x, y, seed) always yields the same value, which
@@ -34,7 +35,7 @@ struct Rgb {
 
 [[nodiscard]] Rgb shaded(Rgb color, int delta) noexcept {
     return Rgb{clamp_add(color.r, delta), clamp_add(color.g, delta),
-               clamp_add(color.b, delta)};
+               clamp_add(color.b, delta), color.a};
 }
 
 // Speckle variation in [-12, +12] applied to most tiles.
@@ -102,9 +103,9 @@ struct Rgb {
             // Diagonal wave bands drifting with x.
             const int wave = (y + x / 6) % 5;
             if (wave == 0) {
-                return shaded(Rgb{96, 150, 232}, speckle(x, y, 66u) / 2);
+                return shaded(Rgb{96, 150, 232, 185}, speckle(x, y, 66u) / 2);
             }
-            return shaded(Rgb{56, 105, 214}, speckle(x, y, 66u) / 2);
+            return shaded(Rgb{56, 105, 214, 185}, speckle(x, y, 66u) / 2);
         }
         case Tile::LogSide: {
             if (x % 4 == 0) {
@@ -129,6 +130,9 @@ struct Rgb {
         }
         case Tile::Leaves: {
             const std::uint32_t h = hash2d(x, y, 99u);
+            if (h % 4u == 3u) {
+                return Rgb{0, 0, 0, 0};  // see-through hole between leaves
+            }
             if (h % 5u == 0u) {
                 return Rgb{34, 74, 26};  // deep shade between leaves
             }
@@ -157,9 +161,10 @@ struct Rgb {
                 return Rgb{168, 204, 212};  // frame
             }
             if (x - y == 2 || x - y == 3) {
-                return Rgb{232, 246, 250};  // shine streak
+                return Rgb{232, 246, 250, 200};  // shine streak
             }
-            return shaded(Rgb{198, 228, 233}, speckle(x, y, 122u) / 3);
+            // Near-clear interior: glass you see through, frame sells it.
+            return shaded(Rgb{198, 228, 233, 35}, speckle(x, y, 122u) / 3);
         }
         case Tile::Count:
         default:
@@ -185,7 +190,7 @@ void write_pixel(AtlasPixels& atlas, int px, int py, Rgb color) noexcept {
     atlas.rgba[offset] = color.r;
     atlas.rgba[offset + 1] = color.g;
     atlas.rgba[offset + 2] = color.b;
-    atlas.rgba[offset + 3] = 255u;  // placeholder art is fully opaque (M1)
+    atlas.rgba[offset + 3] = color.a;
 }
 
 }  // namespace

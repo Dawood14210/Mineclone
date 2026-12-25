@@ -6,10 +6,13 @@
 
 #include <doctest/doctest.h>
 
+#include <algorithm>
+#include <cmath>
 #include <vector>
 
 #include "block.hpp"
 #include "chunk.hpp"
+#include "chunk_mesher.hpp"
 #include "worldgen.hpp"
 
 using namespace cubestead::game;
@@ -42,6 +45,56 @@ struct GeneratedRegion {
         return BlockType::Air;
     }
 };
+
+}  // namespace
+
+namespace {
+
+[[nodiscard]] std::size_t sum_faces(const std::vector<SubMeshData>& groups) {
+    std::size_t total = 0;
+    for (const SubMeshData& submesh : groups) {
+        total += submesh.face_count();
+    }
+    return total;
+}
+
+// Vertex colours of every face whose stored normal equals (nx,ny,nz) and
+// whose centre is at (cx,cy,cz) (within 0.01). Returns (gray, vertex_index
+// offset within its submesh) pairs via the gray values only.
+[[nodiscard]] std::vector<int> face_grays_at(const ChunkMeshData& mesh, float nx,
+                                             float ny, float nz, float cx, float cy,
+                                             float cz) {
+    std::vector<int> grays;
+    const auto scan = [&](const std::vector<SubMeshData>& groups) {
+        for (const SubMeshData& sub : groups) {
+            for (std::size_t f = 0; f < sub.face_count(); ++f) {
+                const float n0 = sub.normals[(f * 4u) * 3u];
+                const float n1 = sub.normals[(f * 4u) * 3u + 1u];
+                const float n2 = sub.normals[(f * 4u) * 3u + 2u];
+                if (n0 != nx || n1 != ny || n2 != nz) {
+                    continue;
+                }
+                float px = 0.0f, py = 0.0f, pz = 0.0f;
+                for (int c = 0; c < 4; ++c) {
+                    px += sub.positions[(f * 4u + c) * 3u];
+                    py += sub.positions[(f * 4u + c) * 3u + 1u];
+                    pz += sub.positions[(f * 4u + c) * 3u + 2u];
+                }
+                px /= 4.0f; py /= 4.0f; pz /= 4.0f;
+                if (std::fabs(px - cx) < 0.01f && std::fabs(py - cy) < 0.01f &&
+                    std::fabs(pz - cz) < 0.01f) {
+                    for (int c = 0; c < 4; ++c) {
+                        grays.push_back(
+                            sub.colors[(f * 4u + static_cast<std::size_t>(c)) * 4u]);
+                    }
+                }
+            }
+        }
+    };
+    scan(mesh.submeshes);
+    scan(mesh.transparent_submeshes);
+    return grays;
+}
 
 }  // namespace
 
@@ -168,4 +221,119 @@ TEST_CASE("Caves carve dry underground only, crust and lakebeds intact") {
         }
     }
     CHECK(cave_cells > 20u);  // the 3x3 sample really contains caves
+}
+
+TEST_CASE("Mesher splits transparent blocks into the second pass (M6)") {
+    Chunk chunk(ChunkCoord{0, 0});
+    chunk.set(5, 10, 5, BlockType::Stone);
+    chunk.set(6, 10, 5, BlockType::Water);
+    const ChunkMeshData mesh = build_chunk_mesh(chunk);
+    // Stone keeps all 6 faces (water is transparent, hides nothing);
+    // water loses its west face against the opaque stone.
+    CHECK(sum_faces(mesh.submeshes) == 6u);
+    CHECK(sum_faces(mesh.transparent_submeshes) == 5u);
+    CHECK(mesh.total_face_count() == 11u);
+
+    // Every submesh carries RGBA colours for all of its vertices.
+    const auto check_colors = [](const std::vector<SubMeshData>& groups) {
+        for (const SubMeshData& sub : groups) {
+            CHECK(sub.colors.size() == sub.vertex_count() * 4u);
+        }
+    };
+    check_colors(mesh.submeshes);
+    check_colors(mesh.transparent_submeshes);
+
+    // Water, glass, and leaves alone produce only transparent faces.
+    for (const BlockType type :
+         {BlockType::Water, BlockType::Glass, BlockType::Leaves}) {
+        Chunk single(ChunkCoord{0, 0});
+        single.set(5, 10, 5, type);
+        const ChunkMeshData only = build_chunk_mesh(single);
+        CHECK(only.submeshes.empty());
+        CHECK(sum_faces(only.transparent_submeshes) == 6u);
+    }
+}
+
+TEST_CASE("Mesher bakes per-face shading into vertex colours (M6)") {
+    Chunk chunk(ChunkCoord{0, 0});
+    chunk.set(5, 10, 5, BlockType::Stone);
+    const ChunkMeshData mesh = build_chunk_mesh(chunk);
+
+    const auto expect_gray = [&](float nx, float ny, float nz, float cx, float cy,
+                                 float cz, int gray) {
+        const std::vector<int> grays = face_grays_at(mesh, nx, ny, nz, cx, cy, cz);
+        REQUIRE(grays.size() == 4u);
+        for (const int value : grays) {
+            CHECK(value == gray);
+        }
+    };
+    expect_gray(0, 1, 0, 5.5f, 11.0f, 5.5f, 255);   // top: full bright
+    expect_gray(0, -1, 0, 5.5f, 10.0f, 5.5f, 128);  // bottom: 0.5
+    expect_gray(0, 0, -1, 5.5f, 10.5f, 5.0f, 204);  // north: 0.8
+    expect_gray(1, 0, 0, 6.0f, 10.5f, 5.5f, 158);   // east: 0.62
+}
+
+TEST_CASE("Mesher ambient occlusion dims crowded corners (M6)") {
+    Chunk chunk(ChunkCoord{0, 0});
+    chunk.set(8, 10, 8, BlockType::Stone);  // A
+    chunk.set(9, 11, 8, BlockType::Stone);  // B: crowds A's east top corners
+    const ChunkMeshData mesh = build_chunk_mesh(chunk);
+
+    std::vector<int> grays = face_grays_at(mesh, 0, 1, 0, 8.5f, 11.0f, 8.5f);
+    REQUIRE(grays.size() == 4u);
+    std::sort(grays.begin(), grays.end());
+    // West corners open (255); east corners lose one AO level (0.84 -> 214).
+    CHECK(grays == std::vector<int>{214, 214, 255, 255});
+}
+
+TEST_CASE("Mesher flips the quad diagonal for AO anisotropy (M6)") {
+    Chunk chunk(ChunkCoord{0, 0});
+    chunk.set(8, 10, 8, BlockType::Stone);  // A
+    chunk.set(9, 11, 8, BlockType::Stone);  // B
+    chunk.set(9, 11, 9, BlockType::Stone);  // C: makes the (0,2) diagonal darker
+    const ChunkMeshData mesh = build_chunk_mesh(chunk);
+
+    bool found = false;
+    for (const SubMeshData& sub : mesh.submeshes) {
+        for (std::size_t f = 0; f < sub.face_count() && !found; ++f) {
+            if (sub.normals[(f * 4u) * 3u + 1u] != 1.0f) {
+                continue;  // not a top face
+            }
+            float px = 0.0f, py = 0.0f, pz = 0.0f;
+            for (int c = 0; c < 4; ++c) {
+                px += sub.positions[(f * 4u + c) * 3u];
+                py += sub.positions[(f * 4u + c) * 3u + 1u];
+                pz += sub.positions[(f * 4u + c) * 3u + 2u];
+            }
+            if (std::fabs(px / 4.0f - 8.5f) > 0.01f || std::fabs(py / 4.0f - 11.0f) > 0.01f ||
+                std::fabs(pz / 4.0f - 8.5f) > 0.01f) {
+                continue;  // not A's top face
+            }
+            found = true;
+            const auto b = static_cast<std::uint16_t>(f * 4u);
+            // Flipped diagonal: (0,1,3) and (1,2,3) instead of (0,1,2),(0,2,3).
+            const std::uint16_t expected[6] = {b,
+                                               static_cast<std::uint16_t>(b + 1u),
+                                               static_cast<std::uint16_t>(b + 3u),
+                                               static_cast<std::uint16_t>(b + 1u),
+                                               static_cast<std::uint16_t>(b + 2u),
+                                               static_cast<std::uint16_t>(b + 3u)};
+            for (std::size_t i = 0; i < 6u; ++i) {
+                CHECK(sub.indices[f * 6u + i] == expected[i]);
+            }
+            // Winding still faces up: (corner1-corner0) x (corner3-corner0) = +Y.
+            const float* p0 = &sub.positions[(f * 4u) * 3u];
+            const float* p1 = &sub.positions[(f * 4u + 1u) * 3u];
+            const float* p3 = &sub.positions[(f * 4u + 3u) * 3u];
+            const float ux = p1[0] - p0[0], uy = p1[1] - p0[1], uz = p1[2] - p0[2];
+            const float vx = p3[0] - p0[0], vy = p3[1] - p0[1], vz = p3[2] - p0[2];
+            const float cnx = uy * vz - uz * vy;
+            const float cny = uz * vx - ux * vz;
+            const float cnz = ux * vy - uy * vx;
+            CHECK(std::fabs(cnx) < 0.01f);
+            CHECK(std::fabs(cny - 1.0f) < 0.01f);
+            CHECK(std::fabs(cnz) < 0.01f);
+        }
+    }
+    CHECK(found);
 }
