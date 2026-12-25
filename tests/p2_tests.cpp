@@ -14,6 +14,7 @@
 #include "day_cycle.hpp"
 #include "editing.hpp"
 #include "lighting.hpp"
+#include "transparent_sort.hpp"
 #include "player.hpp"
 #include "vec3.hpp"
 #include "world.hpp"
@@ -560,4 +561,66 @@ TEST_CASE("Teleport and snap collapse the interpolation bracket (P2)") {
                   player.eye_position().z));
     CHECK(is_near(player.render_pose(0.25f).eye.z,
                   player.eye_position().z));
+}
+
+TEST_CASE("Transparent faces sort far-to-near along the view axis (P2)") {
+    const auto quad_at = [](float z) {
+        SubMeshData sub;
+        sub.positions = {-0.5f, -0.5f, z, 0.5f, -0.5f, z,
+                         0.5f, 0.5f, z,   -0.5f, 0.5f, z};
+        sub.normals = {0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1};
+        sub.texcoords = {0, 0, 1, 0, 1, 1, 0, 1};
+        sub.colors = {255, 255, 255, 255, 255, 255, 255, 255,
+                      255, 255, 255, 255, 255, 255, 255, 255};
+        sub.indices = {0, 1, 2, 0, 2, 3};
+        return sub;
+    };
+    SubMeshData near_a = quad_at(-2.0f);
+    SubMeshData far_quad = quad_at(-10.0f);
+    SubMeshData near_b = quad_at(-2.0f);  // same depth as near_a
+
+    const std::array<const SubMeshData*, 3> subs{&near_a, &far_quad, &near_b};
+    const std::vector<TransparentFace> faces =
+        sort_transparent_faces(subs, Vec3{0, 0, 0}, Vec3{0, 0, -1});
+    REQUIRE(faces.size() == 3u);
+    CHECK(faces[0].submesh == &far_quad);  // farthest first
+    CHECK(is_near(faces[0].view_depth, 10.0f));
+    // Equal depths keep input order (stable sort).
+    CHECK(faces[1].submesh == &near_a);
+    CHECK(faces[2].submesh == &near_b);
+    CHECK(is_near(faces[1].view_depth, 2.0f));
+    CHECK(faces[0].face_index == 0u);
+
+    // Empty input sorts to nothing; nullptrs are skipped.
+    const std::span<const SubMeshData* const> none;
+    CHECK(sort_transparent_faces(none, Vec3{}, Vec3{0, 0, -1}).empty());
+    const std::array<const SubMeshData*, 2> with_null{nullptr, &near_a};
+    CHECK(sort_transparent_faces(with_null, Vec3{}, Vec3{0, 0, -1}).size() == 1u);
+}
+
+TEST_CASE("sort_transparent_faces covers real mesher output (P2)") {
+    Chunk chunk(ChunkCoord{0, 0});
+    chunk.set(5, 10, 5, BlockType::Glass);
+    const ChunkMeshData mesh = build_chunk_mesh(chunk);
+    REQUIRE(mesh.transparent_submeshes.size() == 1u);
+    const SubMeshData& sub = mesh.transparent_submeshes[0];
+    const std::array<const SubMeshData*, 1> subs{&sub};
+
+    // Eye at z=20 looking along -Z: the glass north face (z=5) is the
+    // farthest; the south face (z=6) is nearest.
+    const std::vector<TransparentFace> faces = sort_transparent_faces(
+        subs, Vec3{5.5f, 10.5f, 20.0f}, Vec3{0, 0, -1});
+    REQUIRE(faces.size() == 6u);
+    CHECK(is_near(faces.front().view_depth, 15.0f, 0.01f));
+    CHECK(is_near(faces.back().view_depth, 14.0f, 0.01f));
+    // Every face of the submesh appears exactly once.
+    std::array<int, 6> seen{};
+    seen.fill(0);
+    for (const TransparentFace& face : faces) {
+        REQUIRE(face.face_index < 6u);
+        seen[face.face_index] += 1;
+    }
+    for (const int count : seen) {
+        CHECK(count == 1);
+    }
 }
