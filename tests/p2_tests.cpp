@@ -16,6 +16,7 @@
 #include "atlas.hpp"
 #include "mining.hpp"
 #include "viewmodel.hpp"
+#include "weather.hpp"
 #include "chunk_snapshot.hpp"
 #include "day_cycle.hpp"
 #include "editing.hpp"
@@ -1267,4 +1268,97 @@ TEST_CASE("Crack strip grows monotonically with stage (P2 mining)") {
 
     const AtlasPixels again = generate_crack_strip();
     CHECK(again.rgba == strip.rgba);  // deterministic
+}
+
+TEST_CASE("Weather director cycles clear/rain with eased amount (P2 weather)") {
+    WeatherDirector director(42);
+    CHECK(director.kind() == WeatherKind::Clear);
+    CHECK(director.rain_amount() == 0.0f);
+
+    bool saw_rain = false;
+    bool saw_full = false;
+    bool saw_clear_again = false;
+    for (int i = 0; i < 2400; ++i) {  // 1200 s at 2 Hz steps
+        director.update(0.5f);
+        CHECK(director.rain_amount() >= 0.0f);
+        CHECK(director.rain_amount() <= 1.0f);
+        if (director.raining()) {
+            saw_rain = true;
+            if (director.rain_amount() > 0.9f) {
+                saw_full = true;
+            }
+        } else if (saw_rain && director.rain_amount() < 0.05f) {
+            saw_clear_again = true;
+        }
+    }
+    CHECK(saw_rain);
+    CHECK(saw_full);
+    CHECK(saw_clear_again);
+
+    // Deterministic per seed.
+    WeatherDirector a(7);
+    WeatherDirector b(7);
+    for (int i = 0; i < 400; ++i) {
+        a.update(0.25f);
+        b.update(0.25f);
+    }
+    CHECK(a.kind() == b.kind());
+    CHECK(a.rain_amount() == b.rain_amount());
+}
+
+TEST_CASE("Rain drop field is gated, bounded, and deterministic (P2 weather)") {
+    CHECK(build_rain_drops(1, 0, 64, 0, 0.0f, 0.0f, true).empty());
+    CHECK(build_rain_drops(1, 0, 64, 0, 1.0f, 0.0f, false).empty());
+
+    const std::vector<RainDrop> drops =
+        build_rain_drops(99, 10, 64, -20, 1.0f, 3.25f, true);
+    REQUIRE(!drops.empty());
+    CHECK(drops.size() > 1000u);  // most of the 49x49 field at full amount
+
+    float nearest_intensity = 0.0f;
+    float farthest_intensity = 1.0f;
+    for (const RainDrop& drop : drops) {
+        CHECK(std::fabs(drop.x - 10.0f) <= kRainRadiusCells + 1.0f);
+        CHECK(std::fabs(drop.z + 20.0f) <= kRainRadiusCells + 1.0f);
+        CHECK(drop.y >= 64.0f - kRainFallHeight);
+        CHECK(drop.y <= 64.0f + kRainTopOffset + 0.001f);
+        CHECK(drop.intensity >= 0.0f);
+        CHECK(drop.intensity <= 1.0f);
+        const float dist2 = (drop.x - 10.0f) * (drop.x - 10.0f) +
+                            (drop.z + 20.0f) * (drop.z + 20.0f);
+        if (dist2 < 4.0f) {
+            nearest_intensity = std::max(nearest_intensity, drop.intensity);
+        }
+        if (dist2 > 400.0f) {
+            farthest_intensity = std::min(farthest_intensity, drop.intensity);
+        }
+    }
+    CHECK(nearest_intensity > 0.8f);   // centre drops are opaque-ish
+    CHECK(farthest_intensity < 0.25f);  // edge drops fade away
+
+    // Partial amount thins the field.
+    const std::vector<RainDrop> thin =
+        build_rain_drops(99, 10, 64, -20, 0.3f, 3.25f, true);
+    CHECK(thin.size() < drops.size() / 2u);
+
+    // Deterministic rebuild.
+    const std::vector<RainDrop> again =
+        build_rain_drops(99, 10, 64, -20, 1.0f, 3.25f, true);
+    REQUIRE(again.size() == drops.size());
+    CHECK(again.front().x == drops.front().x);
+    CHECK(again.front().y == drops.front().y);
+    CHECK(again.back().intensity == drops.back().intensity);
+
+    // Time moves the streaks down (same cell, later time -> lower y for
+    // at least the drops that have not wrapped).
+    const std::vector<RainDrop> later =
+        build_rain_drops(99, 10, 64, -20, 1.0f, 3.75f, true);
+    REQUIRE(later.size() == drops.size());
+    int lowered = 0;
+    for (std::size_t i = 0; i < drops.size(); ++i) {
+        if (later[i].y < drops[i].y) {
+            ++lowered;
+        }
+    }
+    CHECK(lowered > 0);
 }
