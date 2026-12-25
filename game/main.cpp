@@ -33,6 +33,8 @@
 // E opens the inventory to assign any block to the selected slot,
 // F toggles creative flight (Space up / Left Ctrl down while flying,
 // Shift boosts). In water you sink slowly; hold Space to swim up.
+// A day/night cycle (8 minutes) turns the sky and light tint; the
+// phase is saved with the world and shown as a clock on the HUD.
 // Esc pauses, Esc on the title menu (or the window
 // close button) quits.
 // (The M0-M2 free-fly camera is retired for now; creative flight is a
@@ -55,6 +57,7 @@
 
 #include "block.hpp"
 #include "chunk.hpp"
+#include "day_cycle.hpp"
 #include "chunk_streamer.hpp"
 #include "editing.hpp"
 #include "fps_counter.hpp"
@@ -72,6 +75,8 @@ namespace {
 
 using cubestead::engine::FpsCounter;
 using cubestead::engine::Frustum;
+using cubestead::engine::DayCycle;
+using cubestead::engine::SkyColor;
 using cubestead::engine::RaycastHit;
 using cubestead::engine::Vec3;
 using cubestead::engine::Window;
@@ -101,8 +106,8 @@ using cubestead::game::save_game;
 
 constexpr float kMaxDeltaSeconds = 0.1f;  // ignore huge hitches (e.g. dragging)
 constexpr int kMaxPhysicsStepsPerFrame = 5;  // drop backlog instead of spiralling
-// A sky-blue clear colour and off-white HUD text, as literal RGBA.
-constexpr Color kSkyColor{102, 191, 255, 255};
+// Off-white HUD text, as literal RGBA. (The sky colour itself comes
+// from the day/night cycle each frame.)
 constexpr Color kTextColor{245, 245, 245, 255};
 constexpr Color kDimTextColor{170, 175, 185, 255};
 // Single save slot in the working directory.
@@ -125,6 +130,12 @@ enum class PauseAction { None, Resume, Save, SaveAndTitle };
     result.fovy = player.fov_degrees();
     result.projection = CAMERA_PERSPECTIVE;
     return result;
+}
+
+[[nodiscard]] Color to_raylib_color(const SkyColor& color) noexcept {
+    return Color{static_cast<unsigned char>(std::lround(color.r * 255.0f)),
+                 static_cast<unsigned char>(std::lround(color.g * 255.0f)),
+                 static_cast<unsigned char>(std::lround(color.b * 255.0f)), 255};
 }
 
 [[nodiscard]] PlayerInput read_input() {
@@ -212,6 +223,7 @@ struct Session {
     ChunkStreamer streamer;
     Player player;
     Hotbar hotbar;
+    DayCycle day_cycle;  // sun phase (P2), restored from the save
     int seed = 1337;
     std::string world_name = "My World";
     bool unsaved_edits = false;
@@ -226,6 +238,7 @@ Session::Session(int seed_value, const std::optional<SaveData>& load_data,
         world_name = load_data->world_name;
         streamer.set_edited_chunks(load_data->edited_chunks);
         hotbar.set_slots(load_data->hotbar_slots);
+        day_cycle.phase = load_data->day_phase;
         hotbar.select(load_data->hotbar_index);
     }
     player.set_fov_degrees(settings.fov_degrees);
@@ -627,6 +640,7 @@ int main() {
         data.hotbar_index =
             static_cast<unsigned int>(session->hotbar.selected_index());
         data.hotbar_slots = session->hotbar.slots();
+        data.day_phase = session->day_cycle.phase;
         data.settings = settings;
         data.edited_chunks = session->streamer.edited_chunks();
         if (!save_game(kSavePath, data)) {
@@ -691,6 +705,8 @@ int main() {
                 if (steps == kMaxPhysicsStepsPerFrame) {
                     physics_accumulator = 0.0f;
                 }
+
+                session->day_cycle.advance(delta);  // the sun marches on
 
                 // Footsteps: every ~2.2 blocks travelled while grounded.
                 const Vec3 feet_now = session->player.position();
@@ -775,7 +791,9 @@ int main() {
             session->player.fov_degrees(), aspect, /*near_plane=*/0.1f,
             /*far_plane=*/220.0f);
 
-        window.begin_frame(kSkyColor);
+        session->renderer.set_tint(
+            to_raylib_color(session->day_cycle.sun_tint()));
+        window.begin_frame(to_raylib_color(session->day_cycle.sky_color()));
         BeginMode3D(to_raylib_camera(session->player));
         session->renderer.draw(frustum, session->player.eye_position());
         if (current_target && current_target->hit) {
@@ -811,9 +829,11 @@ int main() {
                            : (session->player.on_ground() ? "grounded"
                                                           : "airborne"));
             char player_text[192];
+            const int clock_minutes = session->day_cycle.minute_of_day();
             std::snprintf(player_text, sizeof(player_text),
-                          "Pos %.1f %.1f %.1f  %s  speed %.1f%s", pos.x, pos.y, pos.z,
-                          move_state, speed,
+                          "Pos %.1f %.1f %.1f  %s  speed %.1f  %02d:%02d%s",
+                          pos.x, pos.y, pos.z, move_state, speed,
+                          clock_minutes / 60, clock_minutes % 60,
                           session->unsaved_edits ? "  *unsaved" : "");
             DrawText(fps.format().c_str(), 12, 12, 20, kTextColor);
             DrawText(stats_text, 12, 36, 16, kTextColor);

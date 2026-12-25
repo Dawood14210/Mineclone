@@ -13,7 +13,9 @@ The first P2 extra is in: press E for the inventory picker, which assigns any bl
 currently selected hotbar slot (the arrangement is saved with the world). F toggles creative
 flight (Space up / Left Ctrl down, Shift boosts; still collides with blocks, ignores gravity,
 and is not persisted — loading a save always starts grounded). Swimming works too: you sink
-slowly in water and hold Space to swim up (and out onto a 1-block shore).
+slowly in water and hold Space to swim up (and out onto a 1-block shore). The sun cycles over
+8 minutes through dawn, day, dusk, and night (sky colour and light tint follow, the phase is
+saved with the world, and the HUD shows a clock).
 Chunks (16 × 128 × 16) generate and mesh on worker threads around you, upload on the main thread,
 and unload out of radius so memory stays bounded. The player is a 0.6 × 1.8 × 0.6 box with gravity,
 jumping, and sprinting, collided against the voxel grid at a fixed 60 Hz physics step — including
@@ -101,7 +103,8 @@ for now; creative flight is a later P2 extra.)
 - `engine/` — reusable, game-independent code: `window` (RAII raylib window), `free_camera`
   (yaw/pitch free-fly camera), `fps_counter` (smoothed FPS for the HUD), `vec3` (small vector maths),
   `job_system` (thread pool with futures), `frustum` (camera frustum planes for culling), and
-  `voxel_raycast` (DDA grid traversal for targeting blocks).
+  `voxel_raycast` (DDA grid traversal for targeting blocks), and `day_cycle` (sun phase to
+  sky colour/light tint maths for the day-night cycle).
 - `game/` — Cubestead itself, built as the platform-independent `cubestead_game` library plus the
   app-only raylib glue: `block` (block types/properties), `chunk` (16 × 128 × 16 block storage and
   world/chunk coordinate conversion), `atlas` (procedural 128 × 128 placeholder atlas: eleven
