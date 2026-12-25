@@ -36,14 +36,19 @@ endfunction()
 # -----------------------------------------------------------------------------
 # Engine library (platform independent; window.cpp is added only for the app)
 # -----------------------------------------------------------------------------
+find_package(Threads REQUIRED)
+
 add_library(cubestead_engine STATIC
     engine/free_camera.cpp
-    engine/fps_counter.cpp)
+    engine/fps_counter.cpp
+    engine/frustum.cpp
+    engine/job_system.cpp)
 add_library(cubestead::engine ALIAS cubestead_engine)
 
 target_include_directories(cubestead_engine PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/engine")
 target_compile_features(cubestead_engine PUBLIC cxx_std_20)
+target_link_libraries(cubestead_engine PUBLIC Threads::Threads)
 cubestead_apply_warnings(cubestead_engine)
 
 # -----------------------------------------------------------------------------
