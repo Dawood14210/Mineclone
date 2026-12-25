@@ -5,7 +5,10 @@
 #include <cstring>
 #include <utility>
 
+#include <rlgl.h>
+
 #include "atlas.hpp"
+#include "transparent_sort.hpp"
 
 namespace cubestead::game {
 namespace {
@@ -80,7 +83,6 @@ WorldRenderer::WorldRenderer() {
 WorldRenderer::~WorldRenderer() {
     for (const auto& entry : chunks_) {
         unload_meshes(entry.second.meshes);
-        unload_meshes(entry.second.transparent_meshes);
     }
     UnloadMaterial(material_);
     UnloadTexture(texture_);
@@ -102,10 +104,14 @@ void WorldRenderer::upload_chunk(ChunkCoord coord, ChunkMeshData&& data) {
                      origin_z + static_cast<float>(kChunkDepth)};
 
     gpu.meshes.reserve(data.submeshes.size());
-    gpu.transparent_meshes.reserve(data.transparent_submeshes.size());
     upload_submeshes(data.submeshes, gpu.meshes, gpu.face_count);
-    upload_submeshes(data.transparent_submeshes, gpu.transparent_meshes,
-                     gpu.face_count);
+    // Transparent faces are drawn from CPU data sorted per face (see
+    // draw), so they are stored rather than uploaded. Face counting
+    // stays identical for the HUD total.
+    for (const SubMeshData& submesh : data.transparent_submeshes) {
+        gpu.face_count += submesh.face_count();
+    }
+    gpu.transparent_data = std::move(data.transparent_submeshes);
 
     total_faces_ += gpu.face_count;
     chunks_.emplace(coord, std::move(gpu));
@@ -117,14 +123,14 @@ bool WorldRenderer::remove_chunk(ChunkCoord coord) {
         return false;
     }
     unload_meshes(it->second.meshes);
-    unload_meshes(it->second.transparent_meshes);
     total_faces_ -= it->second.face_count;
     chunks_.erase(it);
     return true;
 }
 
 void WorldRenderer::draw(const engine::Frustum& frustum,
-                         engine::Vec3 camera_position) const {
+                         engine::Vec3 camera_position,
+                         engine::Vec3 camera_forward) const {
     // Identity transform (the positional layout raymath's MatrixIdentity()
     // returns). Spelled out to avoid including raymath.h, whose definition
     // bodies trigger -Wmissing-field-initializers noise under -Wextra.
@@ -134,11 +140,10 @@ void WorldRenderer::draw(const engine::Frustum& frustum,
                           0.0f, 0.0f, 0.0f, 1.0f};
     drawn_last_frame_ = 0;
 
-    // Pass 1: opaque. Transparent chunks are collected for pass 2, where
-    // chunk-granular back-to-front sorting keeps blended overlaps mostly
-    // sane (depth testing stays on; faces within a chunk draw in mesher
-    // order, which is fine for one texture atlas).
-    std::vector<const GpuChunk*> transparent_visible;
+    // Pass 1: opaque. Visible chunks' transparent submeshes are gathered
+    // for pass 2, where every face is sorted individually far-to-near
+    // (chunk-granular sorting mis-blends overlapping translucency).
+    std::vector<const SubMeshData*> transparent_submeshes;
     for (const auto& entry : chunks_) {
         const GpuChunk& gpu = entry.second;
         if (!frustum.intersects_aabb(gpu.bounds_min, gpu.bounds_max)) {
@@ -148,31 +153,49 @@ void WorldRenderer::draw(const engine::Frustum& frustum,
         for (const Mesh& mesh : gpu.meshes) {
             DrawMesh(mesh, material_, identity);
         }
-        if (!gpu.transparent_meshes.empty()) {
-            transparent_visible.push_back(&gpu);
+        for (const SubMeshData& submesh : gpu.transparent_data) {
+            transparent_submeshes.push_back(&submesh);
         }
     }
 
-    if (!transparent_visible.empty()) {
-        const auto distance2 = [&camera_position](const GpuChunk* gpu) {
-            const float cx = (gpu->bounds_min.x + gpu->bounds_max.x) * 0.5f;
-            const float cy = (gpu->bounds_min.y + gpu->bounds_max.y) * 0.5f;
-            const float cz = (gpu->bounds_min.z + gpu->bounds_max.z) * 0.5f;
-            const float dx = cx - camera_position.x;
-            const float dy = cy - camera_position.y;
-            const float dz = cz - camera_position.z;
-            return dx * dx + dy * dy + dz * dz;
+    if (!transparent_submeshes.empty()) {
+        const std::vector<TransparentFace> faces = sort_transparent_faces(
+            transparent_submeshes, camera_position, camera_forward);
+
+        // The day/night tint multiplies vertex colours here (the same
+        // role material diffuse plays in the opaque pass).
+        const Color tint = material_.maps[MATERIAL_MAP_DIFFUSE].color;
+        const auto mul = [](unsigned char a, unsigned char b) {
+            return static_cast<unsigned char>(
+                (static_cast<unsigned>(a) * static_cast<unsigned>(b)) / 255u);
         };
-        std::sort(transparent_visible.begin(), transparent_visible.end(),
-                  [&distance2](const GpuChunk* a, const GpuChunk* b) {
-                      return distance2(a) > distance2(b);  // far first
-                  });
+
         BeginBlendMode(BLEND_ALPHA);
-        for (const GpuChunk* gpu : transparent_visible) {
-            for (const Mesh& mesh : gpu->transparent_meshes) {
-                DrawMesh(mesh, material_, identity);
+        rlDisableDepthMask();  // transparent faces must not occlude peers
+        rlSetTexture(texture_.id);
+        rlBegin(RL_TRIANGLES);
+        for (const TransparentFace& face : faces) {
+            const SubMeshData& submesh = *face.submesh;
+            const std::size_t index_base = face.face_index * 6u;
+            for (std::size_t k = 0; k < 6u; ++k) {
+                const std::size_t v =
+                    static_cast<std::size_t>(submesh.indices[index_base + k]);
+                rlColor4ub(mul(submesh.colors[v * 4u + 0u], tint.r),
+                           mul(submesh.colors[v * 4u + 1u], tint.g),
+                           mul(submesh.colors[v * 4u + 2u], tint.b),
+                           mul(submesh.colors[v * 4u + 3u], tint.a));
+                rlNormal3f(submesh.normals[v * 3u], submesh.normals[v * 3u + 1u],
+                           submesh.normals[v * 3u + 2u]);
+                rlTexCoord2f(submesh.texcoords[v * 2u],
+                             submesh.texcoords[v * 2u + 1u]);
+                rlVertex3f(submesh.positions[v * 3u],
+                           submesh.positions[v * 3u + 1u],
+                           submesh.positions[v * 3u + 2u]);
             }
         }
+        rlEnd();
+        rlSetTexture(0);
+        rlEnableDepthMask();
         EndBlendMode();
     }
 }

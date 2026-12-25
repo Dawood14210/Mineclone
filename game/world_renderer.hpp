@@ -1,8 +1,11 @@
 #pragma once
 
 // GPU side of the streamed world: owns the shared atlas texture/material
-// plus one set of raylib meshes per uploaded chunk, and draws only the
-// chunks inside the view frustum.
+// plus one set of raylib meshes per uploaded chunk (opaque pass), and
+// draws only the chunks inside the view frustum. Transparent geometry
+// stays on the CPU (per-chunk SubMeshData copies) because it is drawn
+// per-face sorted back-to-front each frame as one immediate-mode batch
+// (see sort_transparent_faces).
 //
 // Main thread only: upload_chunk calls UploadMesh and remove_chunk calls
 // UnloadMesh, which raylib requires on the thread owning the GL context.
@@ -48,9 +51,10 @@ public:
     // Draws every uploaded chunk whose bounds intersect `frustum`.
     // Vertices are already in world space, so the transform is identity.
     // Call between BeginMode3D/EndMode3D. Opaque meshes draw first;
-    // transparent meshes (water/glass/leaves) draw second, blended and
-    // sorted back-to-front by chunk distance from `camera_position`.
-    void draw(const engine::Frustum& frustum, engine::Vec3 camera_position) const;
+    // transparent faces (water/glass/leaves) draw second, blended and
+    // sorted per-face back-to-front along `camera_forward` (unit).
+    void draw(const engine::Frustum& frustum, engine::Vec3 camera_position,
+              engine::Vec3 camera_forward) const;
 
     [[nodiscard]] bool has_chunk(ChunkCoord coord) const {
         return chunks_.find(coord) != chunks_.end();
@@ -70,9 +74,11 @@ public:
 
 private:
     struct GpuChunk {
-        std::vector<Mesh> meshes;              // opaque pass
-        std::vector<Mesh> transparent_meshes;  // blended pass
-        std::size_t face_count = 0;
+        std::vector<Mesh> meshes;  // opaque pass (GPU resident)
+        // Transparent pass: CPU copies retained for the per-face sorted
+        // immediate-mode draw (no GPU mesh is built for these).
+        std::vector<SubMeshData> transparent_data;
+        std::size_t face_count = 0;  // opaque + transparent (HUD total)
         engine::Vec3 bounds_min{};
         engine::Vec3 bounds_max{};
     };

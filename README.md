@@ -19,7 +19,8 @@ saved with the world, and the HUD shows a clock). Glowstone (hotbar slot 9, or a
 via E) is a light source: place it to light caves and rooms — sky light and lamplight both
 flood-fill through the world, so shaded areas, overhangs, and underground tunnels fall dark
 while glowstone pools brighten their surroundings. Movement is interpolated between the fixed 60 Hz physics steps,
-so the view glides smoothly at any refresh rate.
+so the view glides smoothly at any refresh rate. Transparent blocks (water, glass, leaves)
+are sorted face-by-face back-to-front, so overlapping translucency blends correctly.
 Chunks (16 × 128 × 16) generate and mesh on worker threads around you, upload on the main thread,
 and unload out of radius so memory stays bounded. The player is a 0.6 × 1.8 × 0.6 box with gravity,
 jumping, and sprinting, collided against the voxel grid at a fixed 60 Hz physics step — including
@@ -115,6 +116,7 @@ with unsaved edits. (The old free-fly camera is retired.)
   16 × 16 tiles in a 4 × 4 padded grid), `chunk_mesher` (pure face-culled mesh builder — per-face shading and ambient occlusion baked into
   vertex colours, transparent blocks split into a second pass, submeshes split before raylib's
   65,536-vertex limit), `chunk_snapshot` (centre chunk + neighbour halo, the mesher input),
+  `transparent_sort` (per-face back-to-front ordering for the transparent pass),
   `lighting` (two-channel sky/block-light flood fill over the snapshot, folded into the
   mesher's vertex colours),
   `worldgen` (seeded FastNoiseLite heightmap terrain with cave worms and hashed tree placement),
@@ -127,7 +129,7 @@ with unsaved edits. (The old free-fly camera is retired.)
   is documented in the header), `sfx` (procedural break/place/footstep sounds as filtered-noise
   bursts — app build only), `sample_chunk` (the handcrafted M1 demo chunk, now only a mesher test fixture),
   `world_renderer` (shared atlas texture/material, per-chunk GPU meshes, frustum-culled draws in an
-  opaque pass plus a blended, back-to-front transparent pass — app build only), and `main.cpp`
+  opaque pass plus a blended transparent pass sorted per-face back-to-front — app build only), and `main.cpp`
   (title/pause menus, settings, and the state machine tying it
   together).
 - `tests/` — doctest unit tests for the engine and game logic (`ctest`).

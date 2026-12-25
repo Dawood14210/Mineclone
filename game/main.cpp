@@ -817,7 +817,7 @@ int main() {
             to_raylib_color(session->day_cycle.sun_tint()));
         window.begin_frame(to_raylib_color(session->day_cycle.sky_color()));
         BeginMode3D(to_raylib_camera(pose, session->player.fov_degrees()));
-        session->renderer.draw(frustum, pose.eye);
+        session->renderer.draw(frustum, pose.eye, pose.forward);
         if (current_target && current_target->hit) {
             DrawCubeWires(Vector3{static_cast<float>(current_target->block_x) + 0.5f,
                                   static_cast<float>(current_target->block_y) + 0.5f,
