@@ -13,6 +13,7 @@
 #include "clouds.hpp"
 #include "ambient.hpp"
 #include "particles.hpp"
+#include "viewmodel.hpp"
 #include "chunk_snapshot.hpp"
 #include "day_cycle.hpp"
 #include "editing.hpp"
@@ -1100,4 +1101,56 @@ TEST_CASE("Star field is unit, deterministic, and seed-varied (P2 sky bodies)") 
 
     CHECK(star_directions(0, 1).empty());
     CHECK(star_directions(1, 1).size() == 1u);
+}
+
+TEST_CASE("Viewmodel bob follows walking and settles idle (P2 viewmodel)") {
+    ViewmodelAnimator animator;
+    const ViewmodelPose idle = animator.pose(0.0f);
+    CHECK(idle.bob_up == 0.0f);
+    CHECK(idle.bob_right == 0.0f);
+    CHECK(idle.swing_angle_degrees == 0.0f);
+    CHECK(idle.right_offset > 0.5f);  // rest placement bottom-right
+
+    float max_bob = 0.0f;
+    for (int i = 0; i < 240; ++i) {  // 4 s walking at 5 blocks/s
+        animator.update(1.0f / 60.0f, 5.0f, true);
+        max_bob = std::max(max_bob, animator.pose(0.0f).bob_up);
+    }
+    CHECK(max_bob > 0.03f);
+    CHECK(animator.bob_phase() > 10.0f);  // phase advanced with distance
+
+    for (int i = 0; i < 180; ++i) {  // stand still: bob blend decays
+        animator.update(1.0f / 60.0f, 0.0f, true);
+    }
+    CHECK(animator.pose(0.0f).bob_up < 0.005f);
+
+    // Airborne: phase freezes and bob fades even at speed.
+    animator.update(1.0f / 60.0f, 5.0f, true);
+    const float phase_before = animator.bob_phase();
+    for (int i = 0; i < 120; ++i) {
+        animator.update(1.0f / 60.0f, 5.0f, false);
+    }
+    CHECK(animator.bob_phase() == phase_before);
+    CHECK(animator.pose(0.0f).bob_up < 0.005f);
+}
+
+TEST_CASE("Viewmodel swing chops and recovers; sway breathes (P2 viewmodel)") {
+    ViewmodelAnimator animator;
+    animator.trigger_swing();
+    CHECK(animator.swing_t() == 0.0f);
+    animator.update(0.14f, 0.0f, false);  // half-way: sin(pi/2) = 1
+    const ViewmodelPose mid = animator.pose(0.0f);
+    CHECK(mid.swing_angle_degrees > 30.0f);
+    CHECK(mid.swing_forward > 0.08f);
+
+    animator.update(0.3f, 0.0f, false);  // swing finished
+    const ViewmodelPose done = animator.pose(0.0f);
+    CHECK(is_near(done.swing_angle_degrees, 0.0f, 0.001f));
+    CHECK(is_near(done.swing_forward, 0.0f, 0.001f));
+
+    // Idle sway varies with time but stays small.
+    const float a = animator.pose(0.0f).right_offset;
+    const float b = animator.pose(1.2f).right_offset;  // sway peak
+    CHECK(std::fabs(a - b) > 0.002f);
+    CHECK(std::fabs(b - 0.55f) < 0.05f);
 }

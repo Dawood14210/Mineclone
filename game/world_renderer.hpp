@@ -60,6 +60,10 @@ public:
         return chunks_.find(coord) != chunks_.end();
     }
     [[nodiscard]] std::size_t chunk_count() const noexcept { return chunks_.size(); }
+    // Atlas texture id for immediate-mode draws (held-block viewmodel).
+    [[nodiscard]] unsigned int texture_id() const noexcept {
+        return texture_.id;
+    }
     [[nodiscard]] std::size_t total_faces() const noexcept { return total_faces_; }
     // Sets the material diffuse tint multiplied into every fragment
     // (day/night cycle). White (the default) leaves colours untouched.
