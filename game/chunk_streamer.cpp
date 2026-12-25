@@ -71,39 +71,62 @@ StreamerUpdate ChunkStreamer::update(ChunkCoord focus) {
     for (const ChunkCoord coord : world_.chunk_coords()) {
         if (!in_radius(coord, focus, render_radius_)) {
             world_.unload_chunk(coord);
+            remesh_pending_.erase(coord);
             if (meshed_.erase(coord) > 0u) {
                 result.unloaded.push_back(coord);
             }
         }
     }
 
-    // 2. Submit generation+meshing jobs for wanted chunks we do not have.
+    // 2. Submit jobs for wanted chunks that are missing or stale.
+    //    Missing block data -> generation job (3x3 from seed, on the worker).
+    //    Present but edited   -> remesh job from a snapshot of the current
+    //    World taken here on the main thread. Both carry the chunk's
+    //    current version so stale results can be discarded at harvest.
     const std::vector<ChunkCoord> wanted = chunks_in_radius(focus, render_radius_);
     for (const ChunkCoord coord : wanted) {
-        if (meshed_.contains(coord) || inflight_.contains(coord)) {
+        const bool needs_remesh = remesh_pending_.contains(coord);
+        if (inflight_.contains(coord)) {
             continue;
         }
-        const WorldGenParams params = params_;
-        std::future<MeshJobResult> future = jobs_.submit([params, coord]() {
-            // Runs entirely on a worker with private copies: generate the
-            // 3x3 neighbourhood from the seed, snapshot, mesh the centre.
-            WorldGenerator generator(params);
-            std::array<Chunk, 9> neighbourhood;
-            neighbourhood.fill(Chunk{});
-            int index = 0;
-            for (int dz = -1; dz <= 1; ++dz) {
-                for (int dx = -1; dx <= 1; ++dx) {
-                    neighbourhood[static_cast<std::size_t>(index)] =
-                        generator.generate(ChunkCoord{coord.x + dx, coord.z + dz});
-                    ++index;
+        if (meshed_.contains(coord) && !needs_remesh) {
+            continue;
+        }
+        const unsigned int version = version_of(coord);
+        std::future<MeshJobResult> future;
+        if (world_.has_chunk(coord)) {
+            ChunkSnapshot snapshot = make_snapshot_from_world(world_, coord);
+            future = jobs_.submit(
+                [snapshot = std::move(snapshot), coord, version]() mutable {
+                    ChunkMeshData mesh = build_chunk_mesh(snapshot);
+                    return MeshJobResult{coord, std::nullopt, std::move(mesh),
+                                         version};
+                });
+        } else {
+            const WorldGenParams params = params_;
+            future = jobs_.submit([params, coord, version]() {
+                // Runs entirely on a worker with private copies: generate
+                // the 3x3 neighbourhood from the seed, snapshot, mesh.
+                WorldGenerator generator(params);
+                std::array<Chunk, 9> neighbourhood;
+                neighbourhood.fill(Chunk{});
+                int index = 0;
+                for (int dz = -1; dz <= 1; ++dz) {
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        neighbourhood[static_cast<std::size_t>(index)] =
+                            generator.generate(
+                                ChunkCoord{coord.x + dx, coord.z + dz});
+                        ++index;
+                    }
                 }
-            }
-            const ChunkSnapshot snapshot =
-                make_snapshot_from_chunks(coord, neighbourhood);
-            ChunkMeshData mesh = build_chunk_mesh(snapshot);
-            Chunk centre = std::move(neighbourhood[4]);
-            return MeshJobResult{coord, std::move(centre), std::move(mesh)};
-        });
+                const ChunkSnapshot snapshot =
+                    make_snapshot_from_chunks(coord, neighbourhood);
+                ChunkMeshData mesh = build_chunk_mesh(snapshot);
+                Chunk centre = std::move(neighbourhood[4]);
+                return MeshJobResult{coord, std::move(centre), std::move(mesh),
+                                     version};
+            });
+        }
         inflight_.emplace(coord, std::move(future));
     }
 
@@ -122,16 +145,31 @@ StreamerUpdate ChunkStreamer::update(ChunkCoord focus) {
         }
         const ChunkCoord coord = it->first;
         it = inflight_.erase(it);
-        if (!ok || !in_radius(coord, focus, render_radius_)) {
-            continue;  // stale (player left) or failed: drop silently
+        if (!ok || job_result.version != version_of(coord) ||
+            !in_radius(coord, focus, render_radius_)) {
+            continue;  // stale (edited or player left) or failed: drop silently
         }
-        world_.insert_chunk(std::move(job_result.chunk));
+        if (job_result.generated_chunk && !world_.has_chunk(coord)) {
+            world_.insert_chunk(std::move(*job_result.generated_chunk));
+        }
+        remesh_pending_.erase(coord);
         meshed_.insert(coord);
         result.ready.push_back(
             HarvestedChunk{coord, std::move(job_result.mesh)});
     }
 
     return result;
+}
+
+void ChunkStreamer::invalidate_chunk(ChunkCoord coord) {
+    ++chunk_versions_[coord];
+    remesh_pending_.insert(coord);
+    meshed_.erase(coord);
+}
+
+unsigned int ChunkStreamer::version_of(ChunkCoord coord) const {
+    const auto it = chunk_versions_.find(coord);
+    return it == chunk_versions_.end() ? 0u : it->second;
 }
 
 }  // namespace cubestead::game

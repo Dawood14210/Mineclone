@@ -23,6 +23,7 @@
 
 #include <cstddef>
 #include <future>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -59,6 +60,13 @@ public:
     // chunks, and harvests finished meshes.
     StreamerUpdate update(ChunkCoord focus);
 
+    // Marks a chunk's mesh as stale because its blocks changed (an edit).
+    // Bumps the chunk's version so any in-flight (now stale) job result is
+    // discarded on harvest, and queues a remesh from a fresh snapshot of
+    // the World. The previous GPU mesh stays up until the remesh result
+    // replaces it.
+    void invalidate_chunk(ChunkCoord coord);
+
     [[nodiscard]] const World& world() const noexcept { return world_; }
     // Mutable access for the owning (main) thread, e.g. priming the spawn
     // area or, from M4, applying player edits. Never call from a worker.
@@ -86,9 +94,14 @@ public:
 private:
     struct MeshJobResult {
         ChunkCoord coord{};
-        Chunk chunk;
+        // Present for generation jobs (centre chunk to store on harvest);
+        // empty for remesh jobs, whose block data already lives in World.
+        std::optional<Chunk> generated_chunk;
         ChunkMeshData mesh;
+        unsigned int version = 0;  // chunk version at submission time
     };
+
+    [[nodiscard]] unsigned int version_of(ChunkCoord coord) const;
 
     WorldGenParams params_{};
     int render_radius_ = 4;
@@ -97,6 +110,10 @@ private:
     std::unordered_map<ChunkCoord, std::future<MeshJobResult>, ChunkCoordHash>
         inflight_;
     std::unordered_set<ChunkCoord, ChunkCoordHash> meshed_;
+    // Per-chunk edit counters: a job result only applies when its version
+    // still matches, which is how edits racing in-flight jobs stay safe.
+    std::unordered_map<ChunkCoord, unsigned int, ChunkCoordHash> chunk_versions_;
+    std::unordered_set<ChunkCoord, ChunkCoordHash> remesh_pending_;
 };
 
 }  // namespace cubestead::game
