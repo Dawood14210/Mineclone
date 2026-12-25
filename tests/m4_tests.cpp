@@ -302,7 +302,7 @@ TEST_CASE("Hotbar selection wraps and clamps") {
     }
 
     hotbar.select(8);
-    CHECK(hotbar.selected_block() == BlockType::Water);
+    CHECK(hotbar.selected_block() == BlockType::Glowstone);
     hotbar.select(9);  // out of range: ignored
     CHECK(hotbar.selected_index() == 8u);
 
@@ -334,7 +334,7 @@ TEST_CASE("Hotbar slots can be reassigned by the inventory (P2)") {
     CHECK(hotbar.block_at(0) == BlockType::Stone);
     hotbar.set_slot(9, BlockType::Glass);
     hotbar.set_slot(100, BlockType::Glass);
-    CHECK(hotbar.block_at(8) == BlockType::Water);
+    CHECK(hotbar.block_at(8) == BlockType::Glowstone);
 
     // Bulk restore validates per slot: the Air entry keeps the old block.
     std::array<BlockType, kHotbarSlotCount> restored = default_hotbar_slots();

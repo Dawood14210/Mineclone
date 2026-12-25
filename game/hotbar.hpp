@@ -19,7 +19,7 @@ default_hotbar_slots() noexcept {
     return std::array<BlockType, kHotbarSlotCount>{
         BlockType::Grass, BlockType::Dirt,  BlockType::Stone,
         BlockType::Sand,  BlockType::Planks, BlockType::Log,
-        BlockType::Leaves, BlockType::Glass, BlockType::Water};
+        BlockType::Leaves, BlockType::Glass, BlockType::Glowstone};
 }
 
 class Hotbar {

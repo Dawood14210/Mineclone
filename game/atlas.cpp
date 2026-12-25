@@ -166,6 +166,16 @@ struct Rgb {
             // Near-clear interior: glass you see through, frame sells it.
             return shaded(Rgb{198, 228, 233, 35}, speckle(x, y, 122u) / 3);
         }
+        case Tile::Glowstone: {
+            const std::uint32_t h = hash2d(x, y, 133u);
+            if (h % 7u == 0u) {
+                return Rgb{255, 232, 160};  // hot crystal facet
+            }
+            if (h % 5u == 0u) {
+                return Rgb{196, 128, 44};  // dark crack
+            }
+            return shaded(Rgb{232, 176, 72}, speckle(x, y, 133u));
+        }
         case Tile::Count:
         default:
             return Rgb{255, 0, 255};  // magenta flags "no art" bugs

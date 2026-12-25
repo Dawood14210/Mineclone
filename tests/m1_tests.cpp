@@ -567,7 +567,9 @@ TEST_CASE("Demo chunk: deterministic, every block type present, known layout") {
     }
     CHECK(total == kChunkVolume);
     CHECK(counts[static_cast<std::size_t>(BlockType::Air)] > 0u);
-    for (int i = 1; i < static_cast<int>(BlockType::Count); ++i) {
+    // Every non-air type except Glowstone (a player-placed light source,
+    // added in P2) appears in the demo chunk.
+    for (int i = 1; i < static_cast<int>(BlockType::Glowstone); ++i) {
         CHECK(counts[static_cast<std::size_t>(i)] > 0u);
     }
 

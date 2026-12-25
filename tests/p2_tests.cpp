@@ -1,14 +1,19 @@
-// P2 unit tests: creative flight (hover, vertical control, collision,
-// sprint boost, toggling back to gravity). Pure logic against hand-built
-// Worlds, headless:
+// P2 unit tests: creative flight, swimming, day cycle, and block light
+// (hover, vertical control, collision, sprint boost, glowstone flood
+// fill). Pure logic against hand-built Worlds, headless:
 //   ctest --test-dir build
 
 #include <doctest/doctest.h>
 
 #include <cmath>
 
+#include "block.hpp"
 #include "chunk.hpp"
+#include "chunk_mesher.hpp"
+#include "chunk_snapshot.hpp"
 #include "day_cycle.hpp"
+#include "editing.hpp"
+#include "lighting.hpp"
 #include "player.hpp"
 #include "vec3.hpp"
 #include "world.hpp"
@@ -321,4 +326,173 @@ TEST_CASE("Day cycle wraps, lights noon and midnight (P2)") {
     // Start phase is a morning value.
     cycle.phase = DayCycle::kStartPhase;
     CHECK(cycle.hour_of_day() == 7);
+}
+
+TEST_CASE("Sky light seeds open columns at 15 (P2 block light)") {
+    Chunk chunk(ChunkCoord{0, 0});  // all air
+    const ChunkSnapshot snapshot = make_snapshot_from_chunk(chunk);
+    const ChunkLighting lighting = compute_lighting(snapshot);
+    CHECK(lighting.sky_at_world(snapshot, 8, 64, 8) == 15);
+    CHECK(lighting.sky_at_world(snapshot, 8, 0, 8) == 15);
+    CHECK(lighting.block_at_world(snapshot, 8, 64, 8) == 0);
+}
+
+TEST_CASE("Sky light decays down a sealed tunnel (P2 block light)") {
+    // Solid stone everywhere except an open sky shaft at the west edge
+    // and a 1-cell air tunnel at y=10, z=0: light enters only from the
+    // shaft mouth, losing 1 per cell along the tunnel.
+    const ChunkSnapshot snapshot = make_snapshot(
+        ChunkCoord{0, 0}, [](int x, int y, int z) -> BlockType {
+            if (x == -1) {
+                return BlockType::Air;  // open sky shaft (padded edge)
+            }
+            if (y == 10 && z == 0) {
+                return BlockType::Air;  // tunnel
+            }
+            return BlockType::Stone;
+        });
+    const ChunkLighting lighting = compute_lighting(snapshot);
+    CHECK(lighting.sky_at_world(snapshot, -1, 10, 0) == 15);  // shaft cell
+    // Centre is 9 steps east of the shaft: 15 - 9 = 6.
+    CHECK(lighting.sky_at_world(snapshot, 8, 10, 0) == 6);
+    CHECK(lighting.block_at_world(snapshot, 8, 10, 0) == 0);
+}
+
+TEST_CASE("Sky light attenuates by 2 per water cell (P2 block light)") {
+    const ChunkSnapshot snapshot = make_snapshot(
+        ChunkCoord{0, 0}, [](int, int y, int) -> BlockType {
+            if (y < 10) {
+                return BlockType::Stone;
+            }
+            if (y < 13) {
+                return BlockType::Water;
+            }
+            return BlockType::Air;
+        });
+    const ChunkLighting lighting = compute_lighting(snapshot);
+    CHECK(lighting.sky_at_world(snapshot, 8, 13, 8) == 15);  // air above water
+    CHECK(lighting.sky_at_world(snapshot, 8, 12, 8) == 13);  // top water cell
+    CHECK(lighting.sky_at_world(snapshot, 8, 11, 8) == 11);
+    CHECK(lighting.sky_at_world(snapshot, 8, 10, 8) == 9);
+}
+
+TEST_CASE("Glowstone emits block light that decays and stops at stone (P2)") {
+    Chunk chunk(ChunkCoord{0, 0});
+    chunk.set(8, 10, 8, BlockType::Glowstone);
+    const ChunkSnapshot snapshot = make_snapshot_from_chunk(chunk);
+    const ChunkLighting lighting = compute_lighting(snapshot);
+    CHECK(lighting.block_at_world(snapshot, 8, 10, 8) == 15);   // source cell
+    CHECK(lighting.block_at_world(snapshot, 9, 10, 8) == 14);   // 1 step
+    CHECK(lighting.block_at_world(snapshot, 8, 12, 8) == 13);   // 2 steps up
+    CHECK(lighting.block_at_world(snapshot, 12, 10, 8) == 11);  // 4 steps
+    // Opaque cells carry no sky light, and the lamp adds no sky light.
+    CHECK(lighting.sky_at_world(snapshot, 8, 10, 8) == 0);
+
+    // A lamp sealed inside a stone shell lights nothing outside it.
+    Chunk sealed(ChunkCoord{0, 0});
+    sealed.set(8, 10, 8, BlockType::Glowstone);
+    const int kShell[6][3] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0},
+                              {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+    for (const auto& offset : kShell) {
+        sealed.set(8 + offset[0], 10 + offset[1], 8 + offset[2],
+                   BlockType::Stone);
+    }
+    const ChunkSnapshot sealed_snapshot = make_snapshot_from_chunk(sealed);
+    const ChunkLighting sealed_lighting = compute_lighting(sealed_snapshot);
+    CHECK(sealed_lighting.block_at_world(sealed_snapshot, 8, 10, 8) == 15);
+    CHECK(sealed_lighting.block_at_world(sealed_snapshot, 10, 10, 8) == 0);
+    CHECK(sealed_lighting.block_at_world(sealed_snapshot, 8, 13, 8) == 0);
+}
+
+TEST_CASE("Mesher folds block light into vertex colours (P2)") {
+    // Sealed stone room with an air pocket; the floor block at (8,10,8)
+    // has its top face sampled in the air cell (8,11,8).
+    const auto room_snapshot = [](bool lamp) {
+        return make_snapshot(ChunkCoord{0, 0},
+                             [lamp](int x, int y, int z) -> BlockType {
+                                 if (lamp && x == 11 && y == 11 && z == 8) {
+                                     return BlockType::Glowstone;
+                                 }
+                                 const bool pocket = y >= 11 && y <= 13 &&
+                                                     x >= 5 && x <= 12 &&
+                                                     z >= 5 && z <= 12;
+                                 return pocket ? BlockType::Air
+                                               : BlockType::Stone;
+                             });
+    };
+    const auto floor_top_grays = [](const ChunkSnapshot& snapshot) {
+        const ChunkMeshData mesh = build_chunk_mesh(snapshot);
+        std::vector<int> grays;
+        for (const SubMeshData& sub : mesh.submeshes) {
+            for (std::size_t f = 0; f < sub.face_count(); ++f) {
+                if (sub.normals[(f * 4u) * 3u + 1u] != 1.0f) {
+                    continue;  // not a top face
+                }
+                float cx = 0.0f, cy = 0.0f, cz = 0.0f;
+                for (int c = 0; c < 4; ++c) {
+                    cx += sub.positions[(f * 4u + static_cast<std::size_t>(c)) * 3u];
+                    cy += sub.positions[(f * 4u + static_cast<std::size_t>(c)) * 3u + 1u];
+                    cz += sub.positions[(f * 4u + static_cast<std::size_t>(c)) * 3u + 2u];
+                }
+                if (std::fabs(cx / 4.0f - 8.5f) < 0.01f &&
+                    std::fabs(cy / 4.0f - 11.0f) < 0.01f &&
+                    std::fabs(cz / 4.0f - 8.5f) < 0.01f) {
+                    for (int c = 0; c < 4; ++c) {
+                        grays.push_back(
+                            sub.colors[(f * 4u + static_cast<std::size_t>(c)) * 4u]);
+                    }
+                }
+            }
+        }
+        return grays;
+    };
+
+    const std::vector<int> dark = floor_top_grays(room_snapshot(false));
+    const std::vector<int> lit = floor_top_grays(room_snapshot(true));
+    REQUIRE(dark.size() == 4u);
+    REQUIRE(lit.size() == 4u);
+    // Sealed room: sky 0 -> light curve 0.30 -> gray ~76.
+    CHECK(dark[0] >= 74);
+    CHECK(dark[0] <= 78);
+    // Lamp 3 cells from the sampled cell: block level 12 -> curve 0.879.
+    CHECK(lit[0] > 200);
+    CHECK(lit[0] > dark[0] + 100);
+}
+
+TEST_CASE("block_change_affects_light classifies edits (P2)") {
+    using B = BlockType;
+    CHECK(block_change_affects_light(B::Air, B::Stone));       // opacity
+    CHECK(block_change_affects_light(B::Air, B::Glowstone));   // emission
+    CHECK(block_change_affects_light(B::Glowstone, B::Air));   // removal
+    CHECK(block_change_affects_light(B::Air, B::Water));       // attenuation
+    CHECK(block_change_affects_light(B::Stone, B::Glass));     // opacity loss
+    CHECK_FALSE(block_change_affects_light(B::Stone, B::Dirt));
+    CHECK_FALSE(block_change_affects_light(B::Grass, B::Dirt));
+    CHECK_FALSE(block_change_affects_light(B::Water, B::Leaves));  // both cost 2
+    CHECK_FALSE(block_change_affects_light(B::Stone, B::Stone));
+}
+
+TEST_CASE("Light-affecting edits invalidate a 5x5 neighbourhood (P2)") {
+    const std::vector<ChunkCoord> wide = affected_chunks(8, 8, true);
+    CHECK(wide.size() == 25u);
+    CHECK(wide.front() == ChunkCoord{0, 0});
+    for (std::size_t i = 0; i < wide.size(); ++i) {
+        for (std::size_t j = i + 1; j < wide.size(); ++j) {
+            CHECK_FALSE(wide[i] == wide[j]);  // no duplicates
+        }
+    }
+    bool corner = false;
+    bool edge = false;
+    for (const ChunkCoord coord : wide) {
+        corner = corner || (coord == ChunkCoord{2, 2});
+        edge = edge || (coord == ChunkCoord{-2, 1});
+    }
+    CHECK(corner);  // (+2,+2) diagonal included
+    CHECK(edge);    // (-2,+1) included
+
+    // Border cells still dedupe to exactly 25 unique chunks.
+    CHECK(affected_chunks(0, 0, true).size() == 25u);
+    // Default behaviour is unchanged.
+    CHECK(affected_chunks(8, 8).size() == 1u);
+    CHECK(affected_chunks(0, 8).size() == 2u);
 }

@@ -77,6 +77,7 @@ target_compile_features(fastnoise_lite INTERFACE cxx_std_20)
 # -----------------------------------------------------------------------------
 add_library(cubestead_game STATIC
     game/editing.cpp
+    game/lighting.cpp
     game/hotbar.cpp
     game/atlas.cpp
     game/chunk_mesher.cpp

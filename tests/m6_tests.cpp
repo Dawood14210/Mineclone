@@ -268,7 +268,10 @@ TEST_CASE("Mesher bakes per-face shading into vertex colours (M6)") {
         }
     };
     expect_gray(0, 1, 0, 5.5f, 11.0f, 5.5f, 255);   // top: full bright
-    expect_gray(0, -1, 0, 5.5f, 10.0f, 5.5f, 128);  // bottom: 0.5
+    // Bottom: 0.5 shade x 0.96 light curve = 122. The cell under the lone
+    // stone is sky level 14 (15 leaks in sideways from the open column
+    // next door because the stone itself blocks the vertical seed).
+    expect_gray(0, -1, 0, 5.5f, 10.0f, 5.5f, 122);
     expect_gray(0, 0, -1, 5.5f, 10.5f, 5.0f, 204);  // north: 0.8
     expect_gray(1, 0, 0, 6.0f, 10.5f, 5.5f, 158);   // east: 0.62
 }
