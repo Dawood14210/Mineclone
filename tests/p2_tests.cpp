@@ -1,4 +1,4 @@
-// P2 unit tests: creative flight, swimming, day cycle, and block light
+// P2 unit tests: creative flight, swimming, day cycle, block light,
 // (hover, vertical control, collision, sprint boost, glowstone flood
 // fill). Pure logic against hand-built Worlds, headless:
 //   ctest --test-dir build
@@ -11,6 +11,7 @@
 #include "chunk.hpp"
 #include "chunk_mesher.hpp"
 #include "clouds.hpp"
+#include "particles.hpp"
 #include "chunk_snapshot.hpp"
 #include "day_cycle.hpp"
 #include "editing.hpp"
@@ -717,4 +718,81 @@ TEST_CASE("Cloud triangles are outward boxes with merged runs (P2)") {
     REQUIRE(again.size() == triangles.size());
     CHECK(again.front().x == triangles.front().x);
     CHECK(again.back().z == triangles.back().z);
+}
+
+TEST_CASE("Block break/place bursts spawn, fly, and expire (P2 particles)") {
+    ParticleSystem system(7);
+    system.spawn_block_break(Vec3{8.5f, 10.5f, 8.5f}, BlockType::Grass);
+    REQUIRE(system.alive_count() == ParticleSystem::kBreakParticleCount);
+    for (const Particle& particle : system.particles()) {
+        CHECK(particle.g > particle.r);  // grass palette stays green
+        CHECK(particle.effective_alpha() == particle.a);
+        CHECK(particle.half_size >= 0.045f);
+        CHECK(particle.half_size <= 0.09f);
+        CHECK(particle.velocity.y > 0.0f);  // debris pops upward
+    }
+
+    const float vy0 = system.particles().front().velocity.y;
+    system.update(0.1f);  // shortest lifetime is 0.35 s: nobody dies yet
+    REQUIRE(system.alive_count() == ParticleSystem::kBreakParticleCount);
+    CHECK(is_near(system.particles().front().velocity.y,
+                  vy0 - ParticleSystem::kGravity * 0.1f, 0.001f));
+    // Fully opaque until the fade window (last 35% of life).
+    CHECK(system.particles().front().effective_alpha() ==
+          system.particles().front().a);
+
+    system.update(10.0f);
+    CHECK(system.alive_count() == 0u);
+
+    ParticleSystem placer(7);
+    placer.spawn_block_place(Vec3{}, BlockType::Stone);
+    CHECK(placer.alive_count() == ParticleSystem::kPlaceParticleCount);
+}
+
+TEST_CASE("Particle bursts are deterministic and capped (P2 particles)") {
+    ParticleSystem a(42);
+    ParticleSystem b(42);
+    a.spawn_block_break(Vec3{1, 2, 3}, BlockType::Stone);
+    b.spawn_block_break(Vec3{1, 2, 3}, BlockType::Stone);
+    REQUIRE(a.alive_count() == b.alive_count());
+    CHECK(a.particles().front().position.x == b.particles().front().position.x);
+    CHECK(a.particles().front().velocity.y == b.particles().front().velocity.y);
+    CHECK(a.particles().front().r == b.particles().front().r);
+
+    ParticleSystem c(43);
+    c.spawn_block_break(Vec3{1, 2, 3}, BlockType::Stone);
+    CHECK(c.particles().front().position.x != a.particles().front().position.x);
+
+    ParticleSystem capped(1);
+    for (int i = 0; i < 100; ++i) {
+        capped.spawn_block_break(Vec3{}, BlockType::Dirt);
+    }
+    CHECK(capped.alive_count() == ParticleSystem::kMaxParticles);
+}
+
+TEST_CASE("Particle palette and life fade (P2 particles)") {
+    ParticleSystem glow(9);
+    glow.spawn_block_break(Vec3{}, BlockType::Glowstone);
+    long sum_r = 0;
+    long sum_g = 0;
+    long sum_b = 0;
+    for (const Particle& particle : glow.particles()) {
+        sum_r += particle.r;
+        sum_g += particle.g;
+        sum_b += particle.b;
+    }
+    CHECK(sum_r > sum_g);  // warm average palette
+    CHECK(sum_g > sum_b);
+
+    glow.update(0.5f);  // 0.35 s particles die; the longest-lived fade
+    REQUIRE(glow.alive_count() > 0u);
+    bool faded = false;
+    for (const Particle& particle : glow.particles()) {
+        faded = faded || (particle.effective_alpha() < 200);
+    }
+    CHECK(faded);
+
+    ParticleSystem glass(9);
+    glass.spawn_block_break(Vec3{}, BlockType::Glass);
+    CHECK(glass.particles().front().a == 170);  // translucent shards
 }
