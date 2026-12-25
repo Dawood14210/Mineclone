@@ -1,5 +1,7 @@
 #include "atlas.hpp"
 
+#include <cmath>
+
 namespace cubestead::game {
 namespace {
 
@@ -231,6 +233,42 @@ AtlasPixels generate_placeholder_atlas() {
         }
     }
     return atlas;
+}
+
+AtlasPixels generate_crack_strip() {
+    constexpr int kStages = 10;  // keep in sync with MiningTracker
+    constexpr int kTile = 16;
+    AtlasPixels out;
+    out.width = kStages * kTile;
+    out.height = kTile;
+    out.rgba.assign(static_cast<std::size_t>(out.width * out.height * 4), 0);
+
+    for (int stage = 0; stage < kStages; ++stage) {
+        const float threshold = static_cast<float>(stage + 1) / 9.0f * 1.05f;
+        for (int py = 0; py < kTile; ++py) {
+            for (int px = 0; px < kTile; ++px) {
+                const float dx = static_cast<float>(px) - 7.5f;
+                const float dy = static_cast<float>(py) - 7.5f;
+                const float dist = std::sqrt(dx * dx + dy * dy) / 8.0f;
+                const float angle = std::atan2(dy, dx);
+                const float branch =
+                    0.75f + 0.25f * std::sin(angle * 5.0f + 1.3f);
+                const float jitter = static_cast<float>(hash2d(px, py, 991u) % 1000u) /
+                                     1000.0f;
+                const float birth = dist * branch + (jitter - 0.5f) * 0.35f;
+                if (birth >= threshold) {
+                    continue;
+                }
+                const std::size_t idx = static_cast<std::size_t>(
+                    (py * out.width + stage * kTile + px) * 4);
+                out.rgba[idx + 0] = 25;
+                out.rgba[idx + 1] = 25;
+                out.rgba[idx + 2] = 25;
+                out.rgba[idx + 3] = 215;
+            }
+        }
+    }
+    return out;
 }
 
 }  // namespace cubestead::game

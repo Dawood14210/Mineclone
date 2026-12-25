@@ -121,4 +121,10 @@ struct AtlasPixels {
 // transparent holes punched through the speckle).
 [[nodiscard]] AtlasPixels generate_placeholder_atlas();
 
+// Mining crack strip (P2 extra): 10 stages side by side (160x16), each a
+// 16x16 radial crackle growing from the centre. Dark pixels at alpha 215
+// on transparency elsewhere; stage k's cracks are a superset of stage
+// k-1's. Used by the hold-to-mine overlay in the app.
+[[nodiscard]] AtlasPixels generate_crack_strip();
+
 }  // namespace cubestead::game

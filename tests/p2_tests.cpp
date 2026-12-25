@@ -13,6 +13,8 @@
 #include "clouds.hpp"
 #include "ambient.hpp"
 #include "particles.hpp"
+#include "atlas.hpp"
+#include "mining.hpp"
 #include "viewmodel.hpp"
 #include "chunk_snapshot.hpp"
 #include "day_cycle.hpp"
@@ -1153,4 +1155,116 @@ TEST_CASE("Viewmodel swing chops and recovers; sway breathes (P2 viewmodel)") {
     const float b = animator.pose(1.2f).right_offset;  // sway peak
     CHECK(std::fabs(a - b) > 0.002f);
     CHECK(std::fabs(b - 0.55f) < 0.05f);
+}
+
+TEST_CASE("Mining tracker accumulates, breaks, and resets (P2 mining)") {
+    using B = BlockType;
+    // Hardness ordering: stone slowest, leaves near-instant.
+    CHECK(MiningTracker::break_seconds(B::Stone) >
+          MiningTracker::break_seconds(B::Planks));
+    CHECK(MiningTracker::break_seconds(B::Grass) >
+          MiningTracker::break_seconds(B::Glass));
+    CHECK(MiningTracker::break_seconds(B::Leaves) > 0.0f);
+    CHECK(MiningTracker::break_seconds(B::Air) == 0.0f);
+
+    MiningTracker tracker;
+    const MineTarget stone{5, 10, 5, B::Stone, true};
+    CHECK(tracker.crack_stage() == -1);
+    CHECK_FALSE(tracker.update(0.1f, true, stone));
+    CHECK(is_near(tracker.progress(), 0.1f / 0.6f, 0.01f));
+    CHECK(tracker.crack_stage() >= 0);
+    // 0.6 s total: five more 0.1 s frames; the fifth completes it.
+    for (int i = 0; i < 4; ++i) {
+        CHECK_FALSE(tracker.update(0.1f, true, stone));
+    }
+    CHECK(tracker.update(0.1f, true, stone));  // break frame
+    CHECK(is_near(tracker.progress(), 0.0f));   // restarted for next block
+    CHECK(tracker.crack_stage() == -1);
+
+    // Releasing mid-mine drops progress.
+    tracker.update(0.3f, true, stone);
+    CHECK(tracker.progress() > 0.4f);
+    CHECK_FALSE(tracker.update(0.016f, false, stone));
+    CHECK(tracker.progress() == 0.0f);
+    CHECK(tracker.crack_stage() == -1);
+
+    // Switching cells restarts on the new block; mid-progress reads ~5+.
+    tracker.update(0.3f, true, stone);
+    const MineTarget dirt{6, 10, 5, B::Dirt, true};
+    CHECK_FALSE(tracker.update(0.2f, true, dirt));  // dirt needs 0.25 s
+    CHECK(is_near(tracker.progress(), 0.8f, 0.01f));
+    CHECK(tracker.crack_stage() >= 7);
+
+    // Same cell, different block (the block behind broke): restart.
+    const MineTarget dirt_as_stone{6, 10, 5, B::Stone, true};
+    CHECK_FALSE(tracker.update(0.1f, true, dirt_as_stone));
+    CHECK(is_near(tracker.progress(), 0.1f / 0.6f, 0.01f));
+
+    // Losing the target resets; invalid target never breaks.
+    const MineTarget none{};
+    CHECK_FALSE(tracker.update(0.1f, true, none));
+    CHECK(tracker.progress() == 0.0f);
+    CHECK_FALSE(tracker.update(1.0f, true, none));
+}
+
+TEST_CASE("Instant blocks break on the first held frame (P2 mining)") {
+    MiningTracker tracker;
+    const MineTarget leaves{0, 0, 0, BlockType::Leaves, true};
+    // Leaves have a small but non-zero time; a long frame completes them.
+    CHECK(tracker.update(0.2f, true, leaves));
+
+    MiningTracker instant;
+    const MineTarget air{0, 0, 0, BlockType::Air, true};
+    CHECK(instant.update(0.016f, true, air));  // zero hardness: immediate
+
+    // Crack stage sweeps 0..9 across a full mine.
+    MiningTracker sweeper;
+    const MineTarget stone{1, 2, 3, BlockType::Stone, true};
+    int previous = -1;
+    for (int i = 0; i < 11; ++i) {
+        sweeper.update(0.05f, true, stone);  // 0.5 s of 0.6 s needed
+        const int stage = sweeper.crack_stage();
+        CHECK(stage >= previous);
+        previous = stage;
+    }
+    CHECK(previous >= 8);
+}
+
+TEST_CASE("Crack strip grows monotonically with stage (P2 mining)") {
+    const AtlasPixels strip = generate_crack_strip();
+    CHECK(strip.width == 160);
+    CHECK(strip.height == 16);
+    REQUIRE(strip.rgba.size() == static_cast<std::size_t>(160 * 16 * 4));
+
+    const auto opaque_count = [&strip](int stage) {
+        int count = 0;
+        for (int py = 0; py < 16; ++py) {
+            for (int px = 0; px < 16; ++px) {
+                const std::size_t idx = static_cast<std::size_t>(
+                    (py * strip.width + stage * 16 + px) * 4 + 3);
+                if (strip.rgba[idx] > 0) {
+                    ++count;
+                }
+            }
+        }
+        return count;
+    };
+    int previous = -1;
+    for (int stage = 0; stage < 10; ++stage) {
+        const int count = opaque_count(stage);
+        CHECK(count > previous);  // strictly growing crackle
+        previous = count;
+    }
+    CHECK(opaque_count(0) > 0);     // centre cracks from the first stage
+    CHECK(opaque_count(9) > 100);   // final stage covers much of the tile
+
+    const auto alpha_at = [&strip](int stage, int px, int py) {
+        return strip.rgba[static_cast<std::size_t>(
+            (py * strip.width + stage * 16 + px) * 4 + 3)];
+    };
+    CHECK(alpha_at(9, 7, 7) == 215);  // centre fully cracked at the end
+    CHECK(alpha_at(9, 0, 0) == 0);    // corners never crack
+
+    const AtlasPixels again = generate_crack_strip();
+    CHECK(again.rgba == strip.rgba);  // deterministic
 }
