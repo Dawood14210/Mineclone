@@ -1,4 +1,4 @@
-// Cubestead - M3 entry point.
+// Cubestead - M4 entry point.
 //
 // Opens a window titled "Cubestead" with a walkable player in a seeded,
 // streamed voxel world (M2): chunks generate/mesh on worker threads around
@@ -8,8 +8,14 @@
 // voxel grid — including across chunk borders — integrated at a fixed
 // 60 Hz step independent of render framerate. Terrain is a FastNoiseLite
 // heightmap textured with the runtime placeholder atlas (real art in P1).
+// Blocks can be broken and placed (M4): edits mutate the World on the
+// main thread and invalidate the affected chunk meshes (centre chunk
+// plus border neighbours) for worker remeshing.
 //
 // Controls: mouse look, WASD walk, Space jump, Left Shift sprint,
+// Left Click break / Right Click place (within 6 blocks; the targeted
+// block is wireframe-highlighted and the crosshair marks screen centre),
+// 1-9 or mouse wheel picks the block to place from the 9-slot hotbar,
 // Esc (or the window close button) quits. (The M0-M2 free-fly camera is
 // retired for now; creative flight is a P2 feature.)
 
@@ -20,8 +26,11 @@
 
 #include <raylib.h>
 
+#include "block.hpp"
 #include "chunk.hpp"
 #include "chunk_streamer.hpp"
+#include "editing.hpp"
+#include "hotbar.hpp"
 #include "fps_counter.hpp"
 #include "frustum.hpp"
 #include "player.hpp"
@@ -39,6 +48,15 @@ using cubestead::engine::Window;
 using cubestead::engine::WindowConfig;
 using cubestead::game::ChunkCoord;
 using cubestead::game::ChunkStreamer;
+using cubestead::game::Hotbar;
+using cubestead::game::BlockEditResult;
+using cubestead::game::affected_chunks;
+using cubestead::game::block_name;
+using cubestead::game::break_block;
+using cubestead::game::kHotbarSlotCount;
+using cubestead::game::place_block;
+using cubestead::game::raycast_from_eye;
+using cubestead::engine::RaycastHit;
 using cubestead::game::Player;
 using cubestead::game::PlayerInput;
 using cubestead::game::WorldGenParams;
@@ -108,6 +126,7 @@ int main() {
         static_cast<float>(preview.terrain_height(8, 8) + 1) + 0.5f;
     Player player(Vec3{8.5f, spawn_feet_y, 8.5f}, /*yaw=*/0.0f, /*pitch=*/-15.0f);
     FpsCounter fps;
+    Hotbar hotbar;
 
     // Prime the spawn neighbourhood synchronously so the first physics
     // steps have ground underfoot instead of falling through unloaded
@@ -153,6 +172,40 @@ int main() {
         }
         fps.add_frame(delta);
 
+        // Block targeting + editing (M4): DDA raycast from the eye, up to
+        // kEditReach blocks. Wheel/number keys pick the block to place;
+        // left click breaks the targeted block, right click places the
+        // selected one against its face. Successful edits invalidate the
+        // edited chunk (plus border neighbours) so the streamer remeshes
+        // them on workers; the old mesh stays visible until replaced.
+        const RaycastHit target =
+            raycast_from_eye(streamer.world(), player.eye_position(),
+                             player.forward());
+        const float wheel = GetMouseWheelMove();
+        if (wheel != 0.0f) {
+            hotbar.select_relative(static_cast<int>(wheel));
+        }
+        for (int slot = 0; slot < static_cast<int>(kHotbarSlotCount); ++slot) {
+            if (IsKeyPressed(KEY_ONE + slot)) {
+                hotbar.select(static_cast<std::size_t>(slot));
+            }
+        }
+        if (target.hit) {
+            BlockEditResult edit;
+            if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                edit = break_block(streamer.world(), target);
+            } else if (IsMouseButtonPressed(MOUSE_BUTTON_RIGHT)) {
+                edit = place_block(streamer.world(), target,
+                                   hotbar.selected_block(), player);
+            }
+            if (edit.changed) {
+                for (const ChunkCoord coord :
+                     affected_chunks(edit.block_x, edit.block_z)) {
+                    streamer.invalidate_chunk(coord);
+                }
+            }
+        }
+
         // Stream chunks around the player: submit missing work, free the
         // GPU meshes of evicted chunks, upload whatever workers finished.
         cubestead::game::StreamerUpdate streamed = streamer.update(focus_chunk(player));
@@ -172,6 +225,12 @@ int main() {
         window.begin_frame(kSkyColor);
         BeginMode3D(to_raylib_camera(player));
         renderer.draw(frustum);
+        if (target.hit) {
+            DrawCubeWires(Vector3{static_cast<float>(target.block_x) + 0.5f,
+                                  static_cast<float>(target.block_y) + 0.5f,
+                                  static_cast<float>(target.block_z) + 0.5f},
+                          1.002f, 1.002f, 1.002f, Color{25, 25, 25, 255});
+        }
         EndMode3D();
 
         const Vec3 pos = player.position();
@@ -191,7 +250,56 @@ int main() {
         DrawText(fps.format().c_str(), 12, 12, 20, kTextColor);
         DrawText(stats_text, 12, 36, 16, kTextColor);
         DrawText(player_text, 12, 60, 16, kTextColor);
-        DrawText("Cubestead (M3) - WASD walk, Space jump, Shift sprint, Esc quit",
+        // Crosshair: two bars at screen centre, shadowed for contrast.
+        {
+            const int cx = window.width() / 2;
+            const int cy = window.height() / 2;
+            const Color shadow{0, 0, 0, 120};
+            DrawRectangle(cx - 7, cy - 1, 16, 3, shadow);
+            DrawRectangle(cx - 1, cy - 7, 3, 16, shadow);
+            DrawRectangle(cx - 8, cy - 2, 16, 3, kTextColor);
+            DrawRectangle(cx - 2, cy - 8, 3, 16, kTextColor);
+        }
+
+        // Hotbar: 9 slots along the bottom centre; the selected slot is
+        // outlined white and its block name shown just above.
+        {
+            constexpr int kSlotSize = 48;
+            constexpr int kSlotGap = 4;
+            const int total_width =
+                static_cast<int>(kHotbarSlotCount) * (kSlotSize + kSlotGap) -
+                kSlotGap;
+            const int hotbar_x = (window.width() - total_width) / 2;
+            const int hotbar_y = window.height() - 36 - kSlotSize;
+            const char* selected_name = block_name(hotbar.selected_block());
+            const int name_width = MeasureText(selected_name, 16);
+            DrawText(selected_name, (window.width() - name_width) / 2,
+                     hotbar_y - 22, 16, kTextColor);
+            for (std::size_t i = 0; i < kHotbarSlotCount; ++i) {
+                const int slot_x =
+                    hotbar_x + static_cast<int>(i) * (kSlotSize + kSlotGap);
+                const bool selected = i == hotbar.selected_index();
+                DrawRectangle(slot_x, hotbar_y, kSlotSize, kSlotSize,
+                              Color{0, 0, 0, 90});
+                DrawRectangleLinesEx(
+                    Rectangle{static_cast<float>(slot_x),
+                              static_cast<float>(hotbar_y),
+                              static_cast<float>(kSlotSize),
+                              static_cast<float>(kSlotSize)},
+                    selected ? 3.0f : 1.0f,
+                    selected ? Color{255, 255, 255, 255}
+                             : Color{170, 170, 170, 255});
+                char slot_label[24];
+                std::snprintf(slot_label, sizeof(slot_label), "%zu %s", i + 1,
+                              block_name(hotbar.block_at(i)));
+                const int label_width = MeasureText(slot_label, 10);
+                DrawText(slot_label, slot_x + (kSlotSize - label_width) / 2,
+                         hotbar_y + kSlotSize / 2 - 5, 10, kTextColor);
+            }
+        }
+
+        DrawText("Cubestead (M4) - WASD walk, Space jump, Shift sprint, "
+                 "LMB break, RMB place, 1-9/wheel block, Esc quit",
                  12, window.height() - 28, 16, kTextColor);
         window.end_frame();
     }
