@@ -1,0 +1,221 @@
+#include "atlas.hpp"
+
+namespace cubestead::game {
+namespace {
+
+struct Rgb {
+    std::uint8_t r = 0;
+    std::uint8_t g = 0;
+    std::uint8_t b = 0;
+};
+
+// Small integer hash: same (x, y, seed) always yields the same value, which
+// keeps the placeholder art stable between runs. The +1s keep (0, 0) from
+// hashing to the seed alone.
+[[nodiscard]] std::uint32_t hash2d(int x, int y, std::uint32_t seed) noexcept {
+    std::uint32_t h = seed * 2654435761u;
+    h ^= static_cast<std::uint32_t>(x + 1) * 374761393u;
+    h ^= static_cast<std::uint32_t>(y + 1) * 668265263u;
+    h ^= h >> 13;
+    h *= 1274126177u;
+    return h ^ (h >> 16);
+}
+
+[[nodiscard]] std::uint8_t clamp_add(std::uint8_t value, int delta) noexcept {
+    const int result = static_cast<int>(value) + delta;
+    if (result < 0) {
+        return 0;
+    }
+    if (result > 255) {
+        return 255;
+    }
+    return static_cast<std::uint8_t>(result);
+}
+
+[[nodiscard]] Rgb shaded(Rgb color, int delta) noexcept {
+    return Rgb{clamp_add(color.r, delta), clamp_add(color.g, delta),
+               clamp_add(color.b, delta)};
+}
+
+// Speckle variation in [-12, +12] applied to most tiles.
+[[nodiscard]] int speckle(int x, int y, std::uint32_t seed) noexcept {
+    return static_cast<int>(hash2d(x, y, seed) % 25u) - 12;
+}
+
+[[nodiscard]] Rgb grass_top_pixel(int x, int y) noexcept {
+    const std::uint32_t h = hash2d(x, y, 11u);
+    if (h % 11u == 0u) {
+        return Rgb{72, 124, 40};  // dark blade clump
+    }
+    if (h % 13u == 0u) {
+        return Rgb{122, 186, 68};  // sunlit tip
+    }
+    return shaded(Rgb{96, 160, 54}, speckle(x, y, 11u));
+}
+
+[[nodiscard]] Rgb dirt_pixel(int x, int y) noexcept {
+    const std::uint32_t h = hash2d(x, y, 22u);
+    if (h % 7u == 0u) {
+        return Rgb{105, 73, 50};  // dark clod
+    }
+    if (h % 9u == 0u) {
+        return Rgb{160, 122, 88};  // pale grit
+    }
+    return shaded(Rgb{134, 96, 67}, speckle(x, y, 22u));
+}
+
+// One pixel of tile art. (x, y) are tile-local: (0, 0) is the tile's top-left
+// art pixel, y grows downwards (matching the atlas image layout).
+[[nodiscard]] Rgb tile_pixel(Tile tile, int x, int y) noexcept {
+    switch (tile) {
+        case Tile::GrassTop:
+            return grass_top_pixel(x, y);
+        case Tile::GrassSide: {
+            // Dirt with a jagged grass strip hanging from the top edge. The
+            // strip depth depends only on x so it forms vertical drips.
+            const int depth = 3 + static_cast<int>(hash2d(x, 99, 33u) % 3u);  // 3..5
+            return (y < depth) ? grass_top_pixel(x, y) : dirt_pixel(x, y);
+        }
+        case Tile::Dirt:
+            return dirt_pixel(x, y);
+        case Tile::Stone: {
+            const std::uint32_t h = hash2d(x, y, 44u);
+            if (h % 8u == 0u) {
+                return Rgb{104, 104, 104};
+            }
+            if (h % 17u == 0u) {
+                return Rgb{150, 150, 150};
+            }
+            return shaded(Rgb{128, 128, 128}, speckle(x, y, 44u));
+        }
+        case Tile::Sand: {
+            const std::uint32_t h = hash2d(x, y, 55u);
+            if (h % 9u == 0u) {
+                return Rgb{196, 182, 135};
+            }
+            if (h % 11u == 0u) {
+                return Rgb{234, 222, 182};
+            }
+            return shaded(Rgb{219, 206, 162}, speckle(x, y, 55u) / 2);
+        }
+        case Tile::Water: {
+            // Diagonal wave bands drifting with x.
+            const int wave = (y + x / 6) % 5;
+            if (wave == 0) {
+                return shaded(Rgb{96, 150, 232}, speckle(x, y, 66u) / 2);
+            }
+            return shaded(Rgb{56, 105, 214}, speckle(x, y, 66u) / 2);
+        }
+        case Tile::LogSide: {
+            if (x % 4 == 0) {
+                return shaded(Rgb{82, 63, 38}, speckle(x, y, 77u) / 2);
+            }
+            if (x % 4 == 2) {
+                return shaded(Rgb{122, 100, 62}, speckle(x, y, 77u) / 2);
+            }
+            return shaded(Rgb{106, 84, 50}, speckle(x, y, 77u) / 2);
+        }
+        case Tile::LogTop: {
+            if (x == 0 || y == 0 || x == kTileSizePx - 1 || y == kTileSizePx - 1) {
+                return shaded(Rgb{92, 72, 44}, speckle(x, y, 88u) / 2);  // bark rim
+            }
+            const int dx = 2 * x - (kTileSizePx - 1);
+            const int dy = 2 * y - (kTileSizePx - 1);
+            const int ring = (dx < 0 ? -dx : dx) > (dy < 0 ? -dy : dy)
+                                 ? (dx < 0 ? -dx : dx)
+                                 : (dy < 0 ? -dy : dy);
+            const Rgb base = ((ring / 4) % 2 == 0) ? Rgb{177, 148, 90} : Rgb{140, 114, 66};
+            return shaded(base, speckle(x, y, 88u) / 2);
+        }
+        case Tile::Leaves: {
+            const std::uint32_t h = hash2d(x, y, 99u);
+            if (h % 5u == 0u) {
+                return Rgb{34, 74, 26};  // deep shade between leaves
+            }
+            if (h % 7u == 0u) {
+                return Rgb{82, 144, 54};
+            }
+            return shaded(Rgb{58, 118, 40}, speckle(x, y, 99u));
+        }
+        case Tile::Planks: {
+            const Rgb seam{128, 102, 56};
+            const int board = y / 4;
+            if (y % 4 == 3) {
+                return seam;  // horizontal board gap
+            }
+            const int joint_x = (board * 7 + 3) % kTileSizePx;
+            if (x == joint_x) {
+                return seam;  // staggered butt joint
+            }
+            if (hash2d(x, y, 111u) % 13u == 0u) {
+                return shaded(Rgb{150, 120, 70}, speckle(x, y, 111u) / 2);
+            }
+            return shaded(Rgb{170, 138, 80}, speckle(x, y, 111u) / 2);
+        }
+        case Tile::Glass: {
+            if (x == 0 || y == 0 || x == kTileSizePx - 1 || y == kTileSizePx - 1) {
+                return Rgb{168, 204, 212};  // frame
+            }
+            if (x - y == 2 || x - y == 3) {
+                return Rgb{232, 246, 250};  // shine streak
+            }
+            return shaded(Rgb{198, 228, 233}, speckle(x, y, 122u) / 3);
+        }
+        case Tile::Count:
+        default:
+            return Rgb{255, 0, 255};  // magenta flags "no art" bugs
+    }
+}
+
+[[nodiscard]] int clamp_int(int value, int lo, int hi) noexcept {
+    if (value < lo) {
+        return lo;
+    }
+    if (value > hi) {
+        return hi;
+    }
+    return value;
+}
+
+void write_pixel(AtlasPixels& atlas, int px, int py, Rgb color) noexcept {
+    const std::size_t offset =
+        (static_cast<std::size_t>(py) * static_cast<std::size_t>(atlas.width) +
+         static_cast<std::size_t>(px)) *
+        4u;
+    atlas.rgba[offset] = color.r;
+    atlas.rgba[offset + 1] = color.g;
+    atlas.rgba[offset + 2] = color.b;
+    atlas.rgba[offset + 3] = 255u;  // placeholder art is fully opaque (M1)
+}
+
+}  // namespace
+
+AtlasPixels generate_placeholder_atlas() {
+    AtlasPixels atlas;
+    atlas.width = kAtlasWidthPx;
+    atlas.height = kAtlasHeightPx;
+    atlas.rgba.assign(static_cast<std::size_t>(atlas.width) *
+                          static_cast<std::size_t>(atlas.height) * 4u,
+                      0u);
+
+    const int tile_count = static_cast<int>(Tile::Count);
+    for (int cell = 0; cell < kAtlasColumns * kAtlasRows; ++cell) {
+        const int col = cell % kAtlasColumns;
+        const int row = cell / kAtlasColumns;
+        const Tile tile = (cell < tile_count) ? static_cast<Tile>(cell)
+                                              : Tile::Count;  // unused: magenta
+        for (int py = row * kTileCellPx; py < (row + 1) * kTileCellPx; ++py) {
+            // Padding texels stretch the nearest edge art pixel.
+            const int local_y =
+                clamp_int(py - row * kTileCellPx - kTilePaddingPx, 0, kTileSizePx - 1);
+            for (int px = col * kTileCellPx; px < (col + 1) * kTileCellPx; ++px) {
+                const int local_x = clamp_int(px - col * kTileCellPx - kTilePaddingPx, 0,
+                                              kTileSizePx - 1);
+                write_pixel(atlas, px, py, tile_pixel(tile, local_x, local_y));
+            }
+        }
+    }
+    return atlas;
+}
+
+}  // namespace cubestead::game
