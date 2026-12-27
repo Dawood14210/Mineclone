@@ -38,7 +38,11 @@ enum class Tile : std::uint8_t {
     Planks,
     Glass,
     Glowstone,
-    Count,  // sentinel (12 tiles are used; the grid has room for 16)
+    Snow,
+    Sandstone,
+    Brick,
+    Cobblestone,
+    Count,  // sentinel (all 16 tiles of the 4x4 grid are now used)
 };
 
 inline constexpr int kTileSizePx = 16;
@@ -101,6 +105,14 @@ struct UvRect {
             return Tile::Glass;
         case BlockType::Glowstone:
             return Tile::Glowstone;
+        case BlockType::Snow:
+            return Tile::Snow;
+        case BlockType::Sandstone:
+            return Tile::Sandstone;
+        case BlockType::Brick:
+            return Tile::Brick;
+        case BlockType::Cobblestone:
+            return Tile::Cobblestone;
         case BlockType::Air:
         case BlockType::Count:
         default:

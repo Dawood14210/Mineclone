@@ -37,6 +37,14 @@ struct BaseColor {
             return BaseColor{190, 225, 230, 170};  // translucent shards
         case BlockType::Glowstone:
             return BaseColor{240, 190, 90, 255};
+        case BlockType::Snow:
+            return BaseColor{242, 248, 252, 255};
+        case BlockType::Sandstone:
+            return BaseColor{221, 206, 162, 255};
+        case BlockType::Brick:
+            return BaseColor{156, 86, 68, 255};
+        case BlockType::Cobblestone:
+            return BaseColor{128, 128, 128, 255};
         case BlockType::Air:
         case BlockType::Count:
             return BaseColor{255, 255, 255, 255};
@@ -118,6 +126,37 @@ void ParticleSystem::spawn_landing_dust(engine::Vec3 centre,
     spawn_burst(centre, ground_type, count, /*speed=*/1.4f + strength * 2.2f,
                 /*life_lo=*/0.3f, /*life_hi=*/0.6f, /*up_lo=*/0.02f,
                 /*up_hi=*/0.35f);
+}
+
+void ParticleSystem::spawn_coloured_burst(engine::Vec3 centre,
+                                          std::uint8_t r, std::uint8_t g,
+                                          std::uint8_t b) {
+    const float spread = 3.2f * 0.7f;
+    for (int i = 0; i < kBreakParticleCount; ++i) {
+        if (particles_.size() >= kMaxParticles) {
+            return;
+        }
+        Particle particle;
+        particle.position = centre + engine::Vec3{uniform(-0.4f, 0.4f),
+                                                  uniform(-0.4f, 0.4f),
+                                                  uniform(-0.4f, 0.4f)};
+        particle.velocity = engine::Vec3{uniform(-spread, spread),
+                                         uniform(0.4f, 1.0f) * 3.2f,
+                                         uniform(-spread, spread)};
+        particle.max_life = uniform(0.35f, 0.65f);
+        particle.life = particle.max_life;
+        particle.half_size = uniform(0.045f, 0.09f);
+        const auto jitter = [this](std::uint8_t channel) {
+            const float scaled =
+                static_cast<float>(channel) * uniform(0.82f, 1.15f);
+            return static_cast<std::uint8_t>(std::clamp(scaled, 0.0f, 255.0f));
+        };
+        particle.r = jitter(r);
+        particle.g = jitter(g);
+        particle.b = jitter(b);
+        particle.a = 255;
+        particles_.push_back(particle);
+    }
 }
 
 void ParticleSystem::update(float dt) noexcept {

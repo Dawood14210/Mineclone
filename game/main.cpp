@@ -64,6 +64,7 @@
 #include "atlas.hpp"
 #include "mining.hpp"
 #include "weather.hpp"
+#include "mobs.hpp"
 #include "particles.hpp"
 #include "viewmodel.hpp"
 #include "day_cycle.hpp"
@@ -243,6 +244,7 @@ struct Session {
     WorldRenderer renderer;
     ChunkStreamer streamer;
     Player player;
+    cubestead::game::MobManager mobs;  // passive critters (P2 extra)
     Hotbar hotbar;
     DayCycle day_cycle;  // sun phase (P2), restored from the save
     float cloud_drift_cells = 0.0f;  // cloud pattern offset (P2 extra)
@@ -261,6 +263,7 @@ Session::Session(int seed_value, const std::optional<SaveData>& load_data,
                  const GameSettings& settings)
     : streamer(make_params(seed_value), settings.render_radius),
       player(make_player(seed_value, load_data)),
+      mobs(static_cast<std::uint64_t>(seed_value)),
       seed(seed_value) {
     stars = cubestead::engine::star_directions(
         700, static_cast<std::uint32_t>(seed_value));
@@ -898,6 +901,124 @@ void draw_rain(const std::vector<cubestead::game::RainDrop>& drops,
     EndBlendMode();
 }
 
+// One shaded, yaw-orientated box (mob bodies/heads/legs, P2 extra).
+// half is (side, up, forward) extents; yaw follows the FreeCamera
+// convention (0 = -Z, forward = (sin, 0, -cos)).
+void draw_mob_box(const Vec3& centre, const Vec3& half, float yaw_rad,
+                  const Color& base, const Color& tint) {
+    const Vec3 right{std::cos(yaw_rad), 0.0f, std::sin(yaw_rad)};
+    const Vec3 fwd{std::sin(yaw_rad), 0.0f, -std::cos(yaw_rad)};
+    Vec3 corner[8];
+    for (int i = 0; i < 8; ++i) {
+        const float sx = (i & 1) ? 1.0f : -1.0f;
+        const float sy = (i & 2) ? 1.0f : -1.0f;
+        const float sz = (i & 4) ? 1.0f : -1.0f;
+        corner[i] = centre + right * (sx * half.x) + Vec3{0.0f, 1.0f, 0.0f} *
+                                          (sy * half.y) +
+                    fwd * (sz * half.z);
+    }
+    static const int kFaces[6][4] = {{2, 3, 7, 6},   // top
+                                     {0, 4, 5, 1},   // bottom
+                                     {4, 6, 7, 5},   // front
+                                     {0, 1, 3, 2},   // back
+                                     {1, 5, 7, 3},   // right
+                                     {0, 2, 6, 4}};  // left
+    static const float kFaceShade[6] = {1.0f, 0.5f, 0.85f,
+                                        0.68f, 0.62f, 0.62f};
+    const auto mul = [](unsigned char a, unsigned char b, float shade) {
+        return static_cast<unsigned char>(
+            (static_cast<float>(a) * static_cast<float>(b) * shade) / 255.0f);
+    };
+    rlBegin(RL_TRIANGLES);
+    for (int face = 0; face < 6; ++face) {
+        const float shade = kFaceShade[face];
+        rlColor4ub(mul(base.r, tint.r, shade), mul(base.g, tint.g, shade),
+                   mul(base.b, tint.b, shade), 255);
+        const int* quad = kFaces[face];
+        rlVertex3f(corner[quad[0]].x, corner[quad[0]].y, corner[quad[0]].z);
+        rlVertex3f(corner[quad[1]].x, corner[quad[1]].y, corner[quad[1]].z);
+        rlVertex3f(corner[quad[2]].x, corner[quad[2]].y, corner[quad[2]].z);
+        rlVertex3f(corner[quad[0]].x, corner[quad[0]].y, corner[quad[0]].z);
+        rlVertex3f(corner[quad[2]].x, corner[quad[2]].y, corner[quad[2]].z);
+        rlVertex3f(corner[quad[3]].x, corner[quad[3]].y, corner[quad[3]].z);
+    }
+    rlEnd();
+}
+
+// Pigs and sheep (P2 extra): body + head (+ pig snout) + four legs with
+// a diagonal-pair walk swing, tinted by the day cycle like the world.
+void draw_mobs(const std::vector<cubestead::game::Mob>& mobs,
+               const Color& tint) {
+    if (mobs.empty()) {
+        return;
+    }
+    rlSetTexture(0);
+    rlDisableBackfaceCulling();
+    const auto blend = [](const Color& a, const Color& b, float t) {
+        const auto mix = [t](unsigned char x, unsigned char y) {
+            return static_cast<unsigned char>(
+                static_cast<float>(x) + (static_cast<float>(y) - x) * t);
+        };
+        return Color{mix(a.r, b.r), mix(a.g, b.g), mix(a.b, b.b), 255};
+    };
+    for (const cubestead::game::Mob& mob : mobs) {
+        const bool pig = mob.kind == cubestead::game::MobKind::Pig;
+        const bool zombie = mob.kind == cubestead::game::MobKind::Zombie;
+        Color body = pig ? Color{238, 165, 175, 255}
+                    : zombie ? Color{96, 138, 74, 255}
+                             : Color{238, 238, 235, 255};
+        Color head = pig ? Color{243, 178, 188, 255}
+                    : zombie ? Color{112, 154, 86, 255}
+                             : Color{112, 100, 95, 255};
+        const Color legs = pig ? Color{214, 140, 152, 255}
+                        : zombie ? Color{72, 106, 58, 255}
+                                 : Color{92, 82, 76, 255};
+        if (mob.hurt_flash > 0.0f) {  // hit feedback: flash red
+            const Color hurt{255, 70, 60, 255};
+            body = blend(body, hurt, 0.55f);
+            head = blend(head, hurt, 0.55f);
+        }
+        const float yaw = mob.yaw_degrees * (3.14159265f / 180.0f);
+        const Vec3 right{std::cos(yaw), 0.0f, std::sin(yaw)};
+        const Vec3 fwd{std::sin(yaw), 0.0f, -std::cos(yaw)};
+        const Vec3& feet = mob.feet;
+        const Vec3 body_half = pig ? Vec3{0.42f, 0.30f, 0.50f}
+                                   : Vec3{0.46f, 0.34f, 0.52f};
+        draw_mob_box(feet + Vec3{0.0f, 0.55f, 0.0f}, body_half, yaw, body,
+                     tint);
+        draw_mob_box(feet + fwd * 0.62f + Vec3{0.0f, 0.62f, 0.0f},
+                     Vec3{0.30f, 0.26f, 0.26f}, yaw, head, tint);
+        if (pig) {
+            draw_mob_box(feet + fwd * 0.90f + Vec3{0.0f, 0.52f, 0.0f},
+                         Vec3{0.17f, 0.13f, 0.07f}, yaw,
+                         Color{205, 118, 132, 255}, tint);
+        }
+        if (zombie) {  // arms held out front, as is traditional
+            for (float side_sign : {-1.0f, 1.0f}) {
+                draw_mob_box(feet + right * (side_sign * 0.40f) +
+                                 fwd * 0.58f + Vec3{0.0f, 0.66f, 0.0f},
+                             Vec3{0.09f, 0.09f, 0.34f}, yaw, head, tint);
+            }
+        }
+        // Legs: front-left/back-right swing opposite front-right/back-left.
+        for (int leg = 0; leg < 4; ++leg) {
+            const float side = (leg & 1) ? 1.0f : -1.0f;
+            const float front = (leg & 2) ? 1.0f : -1.0f;
+            const float phase = mob.walk_phase +
+                                (((leg & 1) != 0) == ((leg & 2) != 0)
+                                     ? 3.14159265f
+                                     : 0.0f);
+            const Vec3 leg_centre =
+                feet + right * (side * 0.26f) +
+                fwd * (front * 0.30f + std::sin(phase) * 0.10f) +
+                Vec3{0.0f, 0.13f, 0.0f};
+            draw_mob_box(leg_centre, Vec3{0.09f, 0.13f, 0.09f}, yaw, legs,
+                         tint);
+        }
+    }
+    rlEnableBackfaceCulling();
+}
+
 void draw_particles(const cubestead::game::ParticleSystem& system,
                     const cubestead::engine::Vec3& right,
                     const cubestead::engine::Vec3& up, const Color& tint) {
@@ -1016,6 +1137,8 @@ int main() {
     TextField focused_field = TextField::None;
     float physics_accumulator = 0.0f;
     int last_crack_stage = -1;  // mining tick-sound edge (P2 extra)
+    float mob_attack_cooldown = 0.0f;  // punch rate limit (P2 extra)
+    float mob_hurt_cooldown = 0.0f;    // creature hits on us (P2 extra)
     Vec3 last_feet{};           // for footstep distance tracking
     float step_distance = 0.0f;
     bool inventory_open = false;  // E-key inventory overlay (P2)
@@ -1043,6 +1166,8 @@ int main() {
         feedback_text =
             session->player.death_cause() == Player::DeathCause::Fall
                 ? "You took a nasty fall - back on your feet."
+            : session->player.death_cause() == Player::DeathCause::Mob
+                ? "The creature got you - back on your feet."
                 : "You drowned - back on dry land.";
     };
 
@@ -1222,6 +1347,36 @@ int main() {
                 session->cloud_drift_cells +=
                     delta * cubestead::game::kCloudDriftCellsPerSecond;
                 session->particles.update(delta);
+                session->mobs.update(delta, session->streamer.world(),
+                                     session->player.position(),
+                                     session->day_cycle.daylight());
+                {
+                    // Hostile contact (P2 extra): a zombie touching the
+                    // player bites, on a cooldown so it is not a bleed.
+                    mob_hurt_cooldown =
+                        std::max(0.0f, mob_hurt_cooldown - delta);
+                    if (mob_hurt_cooldown <= 0.0f) {
+                        const Vec3 pf = session->player.position();
+                        for (const cubestead::game::Mob& mob :
+                             session->mobs.mobs()) {
+                            if (mob.kind != cubestead::game::MobKind::Zombie) {
+                                continue;
+                            }
+                            const float dx = mob.feet.x - pf.x;
+                            const float dz = mob.feet.z - pf.z;
+                            const bool overlaps_y =
+                                mob.feet.y < pf.y + Player::kHeight &&
+                                mob.feet.y + cubestead::game::kMobHeight >
+                                    pf.y;
+                            if (overlaps_y && dx * dx + dz * dz < 1.21f) {
+                                session->player.damage_from_mob(3.0f);
+                                mob_hurt_cooldown = 0.9f;
+                                sfx.play_land(0.55f);
+                                break;
+                            }
+                        }
+                    }
+                }
                 {
                     const Vec3 vm_vel = session->player.velocity();
                     session->viewmodel.update(
@@ -1269,9 +1424,51 @@ int main() {
                 // (instant for soft blocks). Repeated viewmodel chops and
                 // a tick per crack stage sell the effort.
                 bool broke_now = false;
+                mob_attack_cooldown =
+                    std::max(0.0f, mob_attack_cooldown - delta);
                 {
                     cubestead::game::MineTarget mine_target{};
-                    if (current_target && current_target->hit) {
+                    // Combat (P2 extra): aiming at a mob turns LMB into
+                    // a punch — mining pauses while a mob is targeted,
+                    // hits knock it back, and repeat punches kill it.
+                    const int mob_index = session->mobs.raycast_mob(
+                        session->player.eye_position(),
+                        session->player.forward(), 6.0f);
+                    const bool attacking_mob = mob_index >= 0 &&
+                        IsMouseButtonDown(MOUSE_BUTTON_LEFT);
+                    if (attacking_mob && mob_attack_cooldown <= 0.0f) {
+                        const std::size_t hit_index =
+                            static_cast<std::size_t>(mob_index);
+                        const cubestead::game::MobKind mob_kind =
+                            session->mobs.mobs()[hit_index].kind;
+                        const Vec3 mob_centre =
+                            session->mobs.mobs()[hit_index].centre();
+                        Vec3 knock = session->player.forward();
+                        knock.y = 0.0f;
+                        knock = normalized(knock) * 7.0f;
+                        knock.y = 4.0f;
+                        const bool killed = session->mobs.damage_mob(
+                            hit_index, 6.0f, knock);
+                        session->viewmodel.trigger_swing();
+                        sfx.play_land(0.35f);
+                        if (killed) {
+                            sfx.play_break();
+                            if (mob_kind == cubestead::game::MobKind::Pig) {
+                                session->particles.spawn_coloured_burst(
+                                    mob_centre, 238, 165, 175);
+                            } else if (mob_kind ==
+                                       cubestead::game::MobKind::Zombie) {
+                                session->particles.spawn_coloured_burst(
+                                    mob_centre, 96, 138, 74);
+                            } else {
+                                session->particles.spawn_coloured_burst(
+                                    mob_centre, 238, 238, 235);
+                            }
+                        }
+                        mob_attack_cooldown = 0.45f;
+                    }
+                    if (!attacking_mob && current_target &&
+                        current_target->hit) {
                         mine_target.valid = true;
                         mine_target.x = current_target->block_x;
                         mine_target.y = current_target->block_y;
@@ -1403,6 +1600,8 @@ int main() {
         BeginMode3D(
             to_raylib_camera(pose, session->player.render_fov_degrees()));
         session->renderer.draw(frustum, pose.eye, pose.forward);
+        draw_mobs(session->mobs.mobs(),
+                  to_raylib_color(session->day_cycle.sun_tint()));
         if (current_target && current_target->hit) {
             DrawCubeWires(Vector3{static_cast<float>(current_target->block_x) + 0.5f,
                                   static_cast<float>(current_target->block_y) + 0.5f,

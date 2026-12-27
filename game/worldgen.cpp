@@ -14,6 +14,10 @@ constexpr int kTreeCanopyReach = 2;
 constexpr std::uint64_t kTreeColumnModulus = 97u;
 // Cave noise threshold: both worm noises must exceed it (see header).
 constexpr float kCaveThreshold = 0.62f;
+// Biome thresholds on the climate field (see climate_at).
+constexpr float kColdClimate = -0.35f;
+constexpr float kDesertClimate = 0.4f;
+constexpr int kSnowlineAboveSea = 14;  // peaks at/above sea+14 are snowy
 
 [[nodiscard]] int clamp_int(int value, int lo, int hi) noexcept {
     return value < lo ? lo : (value > hi ? hi : value);
@@ -40,6 +44,7 @@ constexpr float kCaveThreshold = 0.62f;
 WorldGenerator::WorldGenerator(WorldGenParams params)
     : params_(params),
       noise_(params.seed),
+      climate_noise_(params.seed + 4242),
       cave_noise_a_(params.seed + 777),
       cave_noise_b_(params.seed + 131) {
     noise_.SetNoiseType(FastNoiseLite::NoiseType_OpenSimplex2);
@@ -48,6 +53,11 @@ WorldGenerator::WorldGenerator(WorldGenParams params)
     noise_.SetFractalOctaves(params_.octaves > 0 ? params_.octaves : 1);
     noise_.SetFractalLacunarity(2.0f);
     noise_.SetFractalGain(0.5f);
+
+    // Climate: one very slow field, so biomes span hundreds of blocks.
+    climate_noise_.SetNoiseType(FastNoiseLite::NoiseType_OpenSimplex2);
+    climate_noise_.SetFractalType(FastNoiseLite::FractalType_None);
+    climate_noise_.SetFrequency(0.004f);
 
     // Cave "worms": two independent 3D OpenSimplex2 fields at slightly
     // different scales (features a few blocks across). Independent seeds
@@ -75,6 +85,11 @@ int WorldGenerator::terrain_height(int world_x, int world_z) const {
                                                           : kChunkHeight - 1);
 }
 
+float WorldGenerator::climate_at(int world_x, int world_z) const {
+    return climate_noise_.GetNoise(static_cast<float>(world_x),
+                                   static_cast<float>(world_z));
+}
+
 bool WorldGenerator::cave_noise_hit(int world_x, int world_y, int world_z) const {
     const float x = static_cast<float>(world_x);
     const float y = static_cast<float>(world_y);
@@ -91,6 +106,10 @@ bool WorldGenerator::is_cave_cell(int world_x, int world_y, int world_z) const {
     if (height <= sea_level() + 1) {
         return false;  // dry columns only: never under lakes/beaches
     }
+    if (climate_at(world_x, world_z) > kDesertClimate &&
+        height <= sea_level() + 8) {
+        return false;  // desert crust stays solid, like lakebeds
+    }
     if (world_y > height - 4) {
         return false;  // grass + dirt crust always survives
     }
@@ -102,6 +121,12 @@ WorldGenerator::TreeInfo WorldGenerator::tree_info(int world_x, int world_z) con
     // Grass land only (sandy columns are height <= sea+1) with headroom
     // for a trunk plus canopy under the chunk ceiling.
     if (height <= sea_level() + 1 || height > kChunkHeight - kTreeCanopyReach - 8) {
+        return TreeInfo{};
+    }
+    // No trees in cold snowfields or hot deserts (the spacing lottery
+    // below would happily plant them there otherwise).
+    const float climate = climate_at(world_x, world_z);
+    if (climate < kColdClimate || climate > kDesertClimate) {
         return TreeInfo{};
     }
     const std::uint64_t roll = column_hash(params_.seed, world_x, world_z);
@@ -206,14 +231,26 @@ Chunk WorldGenerator::generate(ChunkCoord coord) const {
             const int world_x = origin_x + local_x;
             const int world_z = origin_z + local_z;
             const int height = terrain_height(world_x, world_z);
-            const bool sandy = height <= sea + 1;
+            const float climate = climate_at(world_x, world_z);
+            const bool desert =
+                climate > kDesertClimate && height <= sea + 8;
+            const bool sandy = height <= sea + 1 || desert;
+            const bool snowy =
+                !sandy && (climate < kColdClimate ||
+                           height >= sea + kSnowlineAboveSea);
 
             for (int y = 0; y <= height; ++y) {
                 BlockType block = BlockType::Stone;
                 if (y == height) {
-                    block = sandy ? BlockType::Sand : BlockType::Grass;
-                } else if (y >= height - 3) {
-                    block = sandy ? BlockType::Sand : BlockType::Dirt;
+                    block = sandy ? BlockType::Sand
+                                  : (snowy ? BlockType::Snow
+                                           : BlockType::Grass);
+                } else if (sandy && y >= height - 5) {
+                    // Sand crust over a sandstone band (beaches/deserts).
+                    block = (y >= height - 2) ? BlockType::Sand
+                                              : BlockType::Sandstone;
+                } else if (!sandy && y >= height - 3) {
+                    block = BlockType::Dirt;
                 }
                 // Cave pass: dry columns only, y in [2, height-4] (the same
                 // predicate as is_cave_cell, with height already known).

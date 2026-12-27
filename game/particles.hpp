@@ -55,6 +55,9 @@ public:
     // arrival). Coloured by the ground block type.
     void spawn_landing_dust(engine::Vec3 centre, BlockType ground_type,
                             float strength01);
+    // Burst in an explicit colour (mob deaths, which have no block type).
+    void spawn_coloured_burst(engine::Vec3 centre, std::uint8_t r,
+                              std::uint8_t g, std::uint8_t b);
 
     // Integrates gravity for `dt` seconds and removes expired particles.
     void update(float dt) noexcept;

@@ -85,6 +85,7 @@ add_library(cubestead_game STATIC
     game/viewmodel.cpp
     game/mining.cpp
     game/weather.cpp
+    game/mobs.cpp
     game/hotbar.cpp
     game/atlas.cpp
     game/chunk_mesher.cpp

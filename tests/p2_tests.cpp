@@ -15,6 +15,7 @@
 #include "particles.hpp"
 #include "atlas.hpp"
 #include "mining.hpp"
+#include "mobs.hpp"
 #include "viewmodel.hpp"
 #include "weather.hpp"
 #include "chunk_snapshot.hpp"
@@ -1361,4 +1362,248 @@ TEST_CASE("Rain drop field is gated, bounded, and deterministic (P2 weather)") {
         }
     }
     CHECK(lowered > 0);
+}
+
+namespace {
+
+// Flat stone floor (top at kFloorTop) over a 5x5 chunk area, optionally
+// with a grass surface layer.
+World make_mob_world(bool grass_surface) {
+    World world{WorldGenerator{WorldGenParams{}}};
+    for (int cx = -2; cx <= 2; ++cx) {
+        for (int cz = -2; cz <= 2; ++cz) {
+            Chunk chunk(ChunkCoord{cx, cz});
+            chunk.fill(BlockType::Stone);
+            for (int y = kFloorTop; y < kChunkHeight; ++y) {
+                for (int z = 0; z < kChunkDepth; ++z) {
+                    for (int x = 0; x < kChunkWidth; ++x) {
+                        chunk.set(x, y, z, BlockType::Air);
+                    }
+                }
+            }
+            if (grass_surface) {
+                for (int z = 0; z < kChunkDepth; ++z) {
+                    for (int x = 0; x < kChunkWidth; ++x) {
+                        chunk.set(x, kFloorTop - 1, z, BlockType::Grass);
+                    }
+                }
+            }
+            world.insert_chunk(chunk);
+        }
+    }
+    return world;
+}
+
+}  // namespace
+
+TEST_CASE("Mobs land on the ground, wander, and despawn far away (P2 mobs)") {
+    World world = make_mob_world(false);
+    MobManager mobs(123);
+    const Vec3 player{8.0f, 10.0f, 8.0f};
+
+    {  // spawn_at snaps a mid-air point down onto the surface below
+        MobManager dropper(5);
+        REQUIRE(dropper.spawn_at(world, Vec3{8.0f, 16.0f, 8.0f},
+                                 MobKind::Pig));
+        CHECK(dropper.mobs().front().feet.y == 10.0f);
+    }
+    REQUIRE(world.set_block_world(12, 10, 8, BlockType::Stone));
+    CHECK_FALSE(mobs.spawn_at(world, Vec3{12.0f, 10.0f, 8.0f},
+                              MobKind::Pig));  // inside the wall block
+    REQUIRE(mobs.spawn_at(world, Vec3{8.0f, 16.0f, 8.0f}, MobKind::Pig));
+
+    for (int i = 0; i < 20; ++i) {  // 1 s: falls and lands, no auto-spawn yet
+        mobs.update(0.05f, world, player);
+    }
+    REQUIRE(mobs.alive_count() == 1);
+    const Vec3 settled = mobs.mobs().front().feet;
+    CHECK(mobs.mobs().front().on_ground);
+    CHECK(is_near(mobs.mobs().front().feet.y, 10.0f, 0.01f));
+
+    bool wandered = false;
+    for (int i = 0; i < 240 && !wandered; ++i) {  // up to 12 s
+        mobs.update(0.05f, world, player);
+        const Vec3 now = mobs.mobs().front().feet;
+        const float dx = now.x - settled.x;
+        const float dz = now.z - settled.z;
+        if (dx * dx + dz * dz > 4.0f) {
+            wandered = true;
+        }
+    }
+    CHECK(wandered);
+
+    mobs.update(0.05f, world, Vec3{500.0f, 10.0f, 8.0f});  // player left
+    CHECK(mobs.alive_count() == 0);
+}
+
+TEST_CASE("Mob raycast, damage, knockback, and death (P2 mobs)") {
+    World world = make_mob_world(false);
+    MobManager mobs(9);
+    const Vec3 player{5.0f, 10.0f, 8.0f};
+    REQUIRE(mobs.spawn_at(world, Vec3{10.0f, 10.0f, 8.0f}, MobKind::Pig));
+
+    const Vec3 eye{5.0f, 10.45f, 8.0f};
+    CHECK(mobs.raycast_mob(eye, Vec3{1.0f, 0.0f, 0.0f}, 6.0f) == 0);
+    CHECK(mobs.raycast_mob(eye, Vec3{0.0f, 1.0f, 0.0f}, 6.0f) == -1);
+    CHECK(mobs.raycast_mob(eye, Vec3{1.0f, 0.0f, 0.0f}, 3.0f) == -1);
+
+    CHECK_FALSE(mobs.damage_mob(0, 6.0f, Vec3{6.0f, 4.0f, 0.0f}));
+    REQUIRE(mobs.alive_count() == 1);
+    CHECK(mobs.mobs().front().health == 4.0f);
+    CHECK(mobs.mobs().front().flee_timer > 0.0f);
+    CHECK(mobs.mobs().front().hurt_flash > 0.0f);
+    CHECK_FALSE(mobs.damage_mob(7, 1.0f, Vec3{}));
+
+    const float start_x = mobs.mobs().front().feet.x;
+    for (int i = 0; i < 6; ++i) {  // knockback + flee carry it east
+        mobs.update(0.05f, world, player);
+    }
+    CHECK(mobs.mobs().front().feet.x > start_x + 0.5f);
+
+    CHECK(mobs.damage_mob(0, 6.0f, Vec3{}));  // lethal: removed
+    CHECK(mobs.alive_count() == 0);
+}
+
+TEST_CASE("Mob population tops up on the surface around the player (P2 mobs)") {
+    World world = make_mob_world(true);
+    MobManager mobs(77);
+    const Vec3 player{8.0f, 10.0f, 8.0f};
+    for (int i = 0; i < 300; ++i) {  // 30 s
+        mobs.update(0.1f, world, player);
+    }
+    CHECK(mobs.alive_count() >= 6);
+    CHECK(mobs.alive_count() <= MobManager::kTargetPopulation);
+    for (const Mob& mob : mobs.mobs()) {
+        CHECK(is_near(mob.feet.y, 10.0f, 0.6f));
+        CHECK(length_squared(mob.feet - player) < 70.0f * 70.0f);
+    }
+}
+
+TEST_CASE("New blocks are opaque, solid, textured, and mineable (P2 blocks/biomes)") {
+    for (BlockType block : {BlockType::Snow, BlockType::Sandstone,
+                            BlockType::Brick, BlockType::Cobblestone}) {
+        CHECK(is_opaque(block));
+        CHECK(is_solid(block));
+        CHECK(block_name(block)[0] != '\0');
+        const Tile top = tile_for_face(block, Face::Top);
+        CHECK(top != Tile::Count);
+        for (Face face : {Face::Bottom, Face::North, Face::South, Face::East,
+                          Face::West}) {
+            CHECK(tile_for_face(block, face) != Tile::Count);
+        }
+    }
+    // Distinct, in-grid tiles.
+    CHECK(static_cast<int>(Tile::Cobblestone) < 16);
+    CHECK(tile_for_face(BlockType::Brick, Face::Top) !=
+          tile_for_face(BlockType::Cobblestone, Face::Top));
+    CHECK(MiningTracker::break_seconds(BlockType::Snow) <
+          MiningTracker::break_seconds(BlockType::Sand));
+    CHECK(MiningTracker::break_seconds(BlockType::Brick) >=
+          MiningTracker::break_seconds(BlockType::Stone));
+    CHECK(MiningTracker::break_seconds(BlockType::Cobblestone) >
+          MiningTracker::break_seconds(BlockType::Sandstone));
+}
+
+TEST_CASE("Biomes: cold lands grow snow, hot lowlands desert (P2 biomes)") {
+    const WorldGenerator gen{WorldGenParams{}};
+    const int sea = gen.sea_level();
+    const auto chunk_local = [](int world) {
+        return world >= 0 ? world / 16 : -((-world + 15) / 16);
+    };
+
+    bool found_snow = false;
+    bool found_desert = false;
+    bool found_peak = false;
+    for (int wx = -300; wx <= 300 && !(found_snow && found_desert); wx += 5) {
+        for (int wz = -300; wz <= 300 && !(found_snow && found_desert);
+             wz += 5) {
+            const int height = gen.terrain_height(wx, wz);
+            const float climate = gen.climate_at(wx, wz);
+            const ChunkCoord coord{chunk_local(wx), chunk_local(wz)};
+            const int lx = wx - coord.x * 16;
+            const int lz = wz - coord.z * 16;
+            if (!found_snow && climate < -0.5f && height > sea + 1) {
+                const Chunk chunk = gen.generate(coord);
+                if (chunk.get(lx, height, lz) == BlockType::Snow &&
+                    chunk.get(lx, height - 1, lz) == BlockType::Dirt) {
+                    found_snow = true;
+                }
+            }
+            if (!found_desert && climate > 0.5f && height > sea + 1 &&
+                height <= sea + 8) {
+                const Chunk chunk = gen.generate(coord);
+                if (chunk.get(lx, height, lz) == BlockType::Sand &&
+                    chunk.get(lx, height - 1, lz) == BlockType::Sand &&
+                    chunk.get(lx, height - 3, lz) == BlockType::Sandstone) {
+                    found_desert = true;
+                }
+            }
+            if (!found_peak && height >= sea + 14 && height > sea + 1 &&
+                climate >= -0.35f && climate <= 0.4f) {
+                const Chunk chunk = gen.generate(coord);
+                if (chunk.get(lx, height, lz) == BlockType::Snow) {
+                    found_peak = true;
+                }
+            }
+        }
+    }
+    CHECK(found_snow);
+    CHECK(found_desert);
+    CHECK(found_peak);
+
+    // Determinism: same seed, same climate field.
+    const WorldGenerator again{WorldGenParams{}};
+    CHECK(again.climate_at(37, -91) == gen.climate_at(37, -91));
+}
+
+TEST_CASE("Zombies chase at night, shrug off hits, and burn at dawn (P2 mobs)") {
+    World world = make_mob_world(false);
+    const Vec3 player{18.0f, 10.0f, 8.0f};
+
+    MobManager mobs(31);
+    REQUIRE(mobs.spawn_at(world, Vec3{8.0f, 10.0f, 8.0f}, MobKind::Zombie));
+    CHECK(mobs.mobs().front().health == MobManager::kZombieHealth);
+
+    // Night chase: closes on the player to the east.
+    for (int i = 0; i < 10; ++i) {
+        mobs.update(0.05f, world, player, /*daylight=*/0.1f);
+    }
+    CHECK(mobs.mobs().front().feet.x > 8.5f);
+    CHECK(mobs.mobs().front().health == MobManager::kZombieHealth);
+
+    // Tough: two punches do not kill a zombie (20 hp).
+    CHECK_FALSE(mobs.damage_mob(0, 6.0f, Vec3{2.0f, 0.0f, 0.0f}));
+    CHECK_FALSE(mobs.damage_mob(0, 6.0f, Vec3{2.0f, 0.0f, 0.0f}));
+    CHECK(mobs.mobs().front().health == 8.0f);
+
+    // Dawn burn: daylight removes it without any punches.
+    for (int i = 0; i < 60; ++i) {
+        mobs.update(0.1f, world, player, /*daylight=*/0.9f);
+    }
+    for (const Mob& mob : mobs.mobs()) {
+        CHECK(mob.kind != MobKind::Zombie);
+    }
+
+    // Night population: undead join after dark, capped.
+    MobManager night(41);
+    for (int i = 0; i < 200; ++i) {  // 20 s
+        night.update(0.1f, world, player, /*daylight=*/0.1f);
+    }
+    std::size_t zombies = 0;
+    for (const Mob& mob : night.mobs()) {
+        if (mob.kind == MobKind::Zombie) {
+            ++zombies;
+        }
+    }
+    CHECK(zombies >= 2);
+    CHECK(zombies <= MobManager::kMaxZombies);
+
+    // Lethal creature damage records the cause for the respawn message.
+    Player victim(Vec3{0.0f, 10.0f, 0.0f});
+    victim.damage_from_mob(5.0f);
+    CHECK(victim.health() == Player::kMaxHealth - 5.0f);
+    CHECK(victim.death_cause() == Player::DeathCause::None);
+    victim.damage_from_mob(100.0f);
+    CHECK(victim.dead());
+    CHECK(victim.death_cause() == Player::DeathCause::Mob);
 }

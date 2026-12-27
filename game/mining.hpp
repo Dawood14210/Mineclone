@@ -40,10 +40,18 @@ public:
                 return 0.08f;
             case BlockType::Glass:
                 return 0.15f;
+            case BlockType::Snow:
+                return 0.15f;
             case BlockType::Grass:
             case BlockType::Dirt:
             case BlockType::Sand:
                 return 0.25f;
+            case BlockType::Sandstone:
+                return 0.35f;
+            case BlockType::Cobblestone:
+                return 0.55f;
+            case BlockType::Brick:
+                return 0.6f;
             case BlockType::Planks:
             case BlockType::Log:
                 return 0.45f;
