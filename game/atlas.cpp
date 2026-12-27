@@ -178,6 +178,57 @@ struct Rgb {
             }
             return shaded(Rgb{232, 176, 72}, speckle(x, y, 133u));
         }
+        case Tile::Snow: {
+            const std::uint32_t h = hash2d(x, y, 144u);
+            if (h % 11u == 0u) {
+                return Rgb{255, 255, 255};  // sparkle
+            }
+            if (h % 7u == 0u) {
+                return Rgb{214, 228, 240};  // blue-grey shadow patch
+            }
+            return shaded(Rgb{242, 248, 252}, speckle(x, y, 144u) / 2);
+        }
+        case Tile::Sandstone: {
+            if (y % 4 == 3) {
+                return shaded(Rgb{198, 182, 130}, speckle(x, y, 155u) / 3);
+            }
+            if (hash2d(x, y, 155u) % 13u == 0u) {
+                return Rgb{232, 220, 182};
+            }
+            return shaded(Rgb{221, 206, 162}, speckle(x, y, 155u) / 2);
+        }
+        case Tile::Brick: {
+            const Rgb mortar{186, 172, 164};
+            const int course = y / 4;
+            if (y % 4 == 3) {
+                return mortar;  // mortar bed joint
+            }
+            const int offset = (course % 2 == 0) ? 0 : 8;
+            if ((x + offset) % 8 == 7) {
+                return mortar;  // vertical joint, staggered per course
+            }
+            const std::uint32_t id =
+                static_cast<std::uint32_t>((x + offset) / 8 + course * 3);
+            switch (id % 3u) {
+                case 0:
+                    return shaded(Rgb{156, 86, 68}, speckle(x, y, 166u) / 2);
+                case 1:
+                    return shaded(Rgb{148, 80, 64}, speckle(x, y, 166u) / 2);
+                default:
+                    return shaded(Rgb{166, 96, 76}, speckle(x, y, 166u) / 2);
+            }
+        }
+        case Tile::Cobblestone: {
+            if ((x % 4 == 0) || (y % 4 == 0)) {
+                return shaded(Rgb{92, 92, 92}, speckle(x, y, 177u) / 2);
+            }
+            const std::uint32_t cell = hash2d(x / 4, y / 4, 177u) % 4u;
+            const Rgb base = cell == 0u ? Rgb{128, 128, 128}
+                                 : cell == 1u ? Rgb{116, 116, 116}
+                                 : cell == 2u ? Rgb{142, 142, 142}
+                                              : Rgb{106, 106, 106};
+            return shaded(base, speckle(x, y, 177u));
+        }
         case Tile::Count:
         default:
             return Rgb{255, 0, 255};  // magenta flags "no art" bugs

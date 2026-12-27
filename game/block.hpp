@@ -22,6 +22,10 @@ enum class BlockType : std::uint8_t {
     Planks,
     Glass,
     Glowstone,  // P2: light emitter (appended; older values unchanged)
+    Snow,       // P2 biomes: cold lands and high peaks (appended)
+    Sandstone,  // P2 biomes: under sand and desert crusts (appended)
+    Brick,      // P2: building block (appended)
+    Cobblestone,// P2: building block (appended)
     Count,      // sentinel: number of block types (never stored in a chunk)
 };
 
@@ -66,6 +70,14 @@ struct BlockProps {
         case BlockType::Glowstone:
             // Opaque light source: full block-light emission (15).
             return BlockProps{true, true, "glowstone", 15};
+        case BlockType::Snow:
+            return BlockProps{true, true, "snow"};
+        case BlockType::Sandstone:
+            return BlockProps{true, true, "sandstone"};
+        case BlockType::Brick:
+            return BlockProps{true, true, "brick"};
+        case BlockType::Cobblestone:
+            return BlockProps{true, true, "cobblestone"};
         case BlockType::Air:
         case BlockType::Count:
         default:

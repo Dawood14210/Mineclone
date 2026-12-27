@@ -37,6 +37,14 @@ struct BaseColor {
             return BaseColor{190, 225, 230, 170};  // translucent shards
         case BlockType::Glowstone:
             return BaseColor{240, 190, 90, 255};
+        case BlockType::Snow:
+            return BaseColor{242, 248, 252, 255};
+        case BlockType::Sandstone:
+            return BaseColor{221, 206, 162, 255};
+        case BlockType::Brick:
+            return BaseColor{156, 86, 68, 255};
+        case BlockType::Cobblestone:
+            return BaseColor{128, 128, 128, 255};
         case BlockType::Air:
         case BlockType::Count:
             return BaseColor{255, 255, 255, 255};

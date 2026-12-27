@@ -183,12 +183,23 @@ TEST_CASE("Worldgen column layout follows the sea-level rules") {
     const int sea = gen.sea_level();
     CHECK(sea == 48);
 
-    const auto expected_at = [sea](int height, int y) {
+    // Column layout including biomes (P2): beaches and hot lowlands are
+    // sand over sandstone; cold lands and peaks wear snow over dirt.
+    const auto expected_at = [&gen, sea](int wx, int wz, int height, int y) {
+        const float climate = gen.climate_at(wx, wz);
+        const bool desert = climate > 0.4f && height <= sea + 8;
+        const bool sandy = height <= sea + 1 || desert;
+        const bool snowy =
+            !sandy && (climate < -0.35f || height >= sea + 14);
         if (y == height) {
-            return height <= sea + 1 ? BlockType::Sand : BlockType::Grass;
+            return sandy ? BlockType::Sand
+                         : (snowy ? BlockType::Snow : BlockType::Grass);
         }
-        if (y >= height - 3) {
-            return height <= sea + 1 ? BlockType::Sand : BlockType::Dirt;
+        if (sandy && y >= height - 5) {
+            return y >= height - 2 ? BlockType::Sand : BlockType::Sandstone;
+        }
+        if (!sandy && y >= height - 3) {
+            return BlockType::Dirt;
         }
         return BlockType::Stone;
     };
@@ -200,8 +211,10 @@ TEST_CASE("Worldgen column layout follows the sea-level rules") {
         for (int lz = 0; lz < kChunkDepth; ++lz) {
             for (int lx = 0; lx < kChunkWidth; ++lx) {
                 const int h = gen.terrain_height(origin_x + lx, origin_z + lz);
-                CHECK(chunk.get(lx, h, lz) == expected_at(h, h));
-                CHECK(chunk.get(lx, h - 1, lz) == expected_at(h, h - 1));
+                CHECK(chunk.get(lx, h, lz) ==
+                      expected_at(origin_x + lx, origin_z + lz, h, h));
+                CHECK(chunk.get(lx, h - 1, lz) ==
+                      expected_at(origin_x + lx, origin_z + lz, h, h - 1));
                 if (h > 4) {
                     CHECK(chunk.get(lx, 0, lz) == BlockType::Stone);
                 }

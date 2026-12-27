@@ -201,10 +201,25 @@ TEST_CASE("Caves carve dry underground only, crust and lakebeds intact") {
             const int height = region.generator.terrain_height(wx, wz);
             const bool dry = height > sea + 1;
             if (dry) {
-                // Surface and crust survive everywhere.
-                CHECK(region.block_at(wx, height, wz) == BlockType::Grass);
-                CHECK(region.block_at(wx, height - 1, wz) == BlockType::Dirt);
-                CHECK(region.block_at(wx, height - 3, wz) == BlockType::Dirt);
+                // Surface and crust survive everywhere (biome-aware:
+                // deserts wear sand, cold lands/peaks wear snow).
+                const float climate = region.generator.climate_at(wx, wz);
+                const bool desert =
+                    climate > 0.4f && height <= sea + 8;
+                if (desert) {
+                    CHECK(region.block_at(wx, height, wz) == BlockType::Sand);
+                    CHECK(region.block_at(wx, height - 1, wz) ==
+                          BlockType::Sand);
+                } else {
+                    const bool snowy =
+                        climate < -0.35f || height >= sea + 14;
+                    CHECK(region.block_at(wx, height, wz) ==
+                          (snowy ? BlockType::Snow : BlockType::Grass));
+                    CHECK(region.block_at(wx, height - 1, wz) ==
+                          BlockType::Dirt);
+                    CHECK(region.block_at(wx, height - 3, wz) ==
+                          BlockType::Dirt);
+                }
             }
             for (int y = 2; y <= height - 4; ++y) {
                 const BlockType block = region.block_at(wx, y, wz);

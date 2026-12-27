@@ -65,6 +65,11 @@ public:
     // beyond what the noise itself produces).
     [[nodiscard]] int terrain_height(int world_x, int world_z) const;
 
+    // Slow-varying climate field in [-1, 1] (large regions): cold areas
+    // (below -0.35) grow snow, hot areas (above 0.4) turn dry lowlands
+    // to desert. Exposed for tests/world queries.
+    [[nodiscard]] float climate_at(int world_x, int world_z) const;
+
     // Generates the full 16 x 128 x 16 chunk at `coord` from the seed.
     [[nodiscard]] Chunk generate(ChunkCoord coord) const;
 
@@ -90,6 +95,7 @@ private:
 
     WorldGenParams params_{};
     FastNoiseLite noise_;
+    FastNoiseLite climate_noise_;
     FastNoiseLite cave_noise_a_;
     FastNoiseLite cave_noise_b_;
 };

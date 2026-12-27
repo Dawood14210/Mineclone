@@ -1478,3 +1478,80 @@ TEST_CASE("Mob population tops up on the surface around the player (P2 mobs)") {
         CHECK(length_squared(mob.feet - player) < 70.0f * 70.0f);
     }
 }
+
+TEST_CASE("New blocks are opaque, solid, textured, and mineable (P2 blocks/biomes)") {
+    for (BlockType block : {BlockType::Snow, BlockType::Sandstone,
+                            BlockType::Brick, BlockType::Cobblestone}) {
+        CHECK(is_opaque(block));
+        CHECK(is_solid(block));
+        CHECK(block_name(block)[0] != '\0');
+        const Tile top = tile_for_face(block, Face::Top);
+        CHECK(top != Tile::Count);
+        for (Face face : {Face::Bottom, Face::North, Face::South, Face::East,
+                          Face::West}) {
+            CHECK(tile_for_face(block, face) != Tile::Count);
+        }
+    }
+    // Distinct, in-grid tiles.
+    CHECK(static_cast<int>(Tile::Cobblestone) < 16);
+    CHECK(tile_for_face(BlockType::Brick, Face::Top) !=
+          tile_for_face(BlockType::Cobblestone, Face::Top));
+    CHECK(MiningTracker::break_seconds(BlockType::Snow) <
+          MiningTracker::break_seconds(BlockType::Sand));
+    CHECK(MiningTracker::break_seconds(BlockType::Brick) >=
+          MiningTracker::break_seconds(BlockType::Stone));
+    CHECK(MiningTracker::break_seconds(BlockType::Cobblestone) >
+          MiningTracker::break_seconds(BlockType::Sandstone));
+}
+
+TEST_CASE("Biomes: cold lands grow snow, hot lowlands desert (P2 biomes)") {
+    const WorldGenerator gen{WorldGenParams{}};
+    const int sea = gen.sea_level();
+    const auto chunk_local = [](int world) {
+        return world >= 0 ? world / 16 : -((-world + 15) / 16);
+    };
+
+    bool found_snow = false;
+    bool found_desert = false;
+    bool found_peak = false;
+    for (int wx = -300; wx <= 300 && !(found_snow && found_desert); wx += 5) {
+        for (int wz = -300; wz <= 300 && !(found_snow && found_desert);
+             wz += 5) {
+            const int height = gen.terrain_height(wx, wz);
+            const float climate = gen.climate_at(wx, wz);
+            const ChunkCoord coord{chunk_local(wx), chunk_local(wz)};
+            const int lx = wx - coord.x * 16;
+            const int lz = wz - coord.z * 16;
+            if (!found_snow && climate < -0.5f && height > sea + 1) {
+                const Chunk chunk = gen.generate(coord);
+                if (chunk.get(lx, height, lz) == BlockType::Snow &&
+                    chunk.get(lx, height - 1, lz) == BlockType::Dirt) {
+                    found_snow = true;
+                }
+            }
+            if (!found_desert && climate > 0.5f && height > sea + 1 &&
+                height <= sea + 8) {
+                const Chunk chunk = gen.generate(coord);
+                if (chunk.get(lx, height, lz) == BlockType::Sand &&
+                    chunk.get(lx, height - 1, lz) == BlockType::Sand &&
+                    chunk.get(lx, height - 3, lz) == BlockType::Sandstone) {
+                    found_desert = true;
+                }
+            }
+            if (!found_peak && height >= sea + 14 && height > sea + 1 &&
+                climate >= -0.35f && climate <= 0.4f) {
+                const Chunk chunk = gen.generate(coord);
+                if (chunk.get(lx, height, lz) == BlockType::Snow) {
+                    found_peak = true;
+                }
+            }
+        }
+    }
+    CHECK(found_snow);
+    CHECK(found_desert);
+    CHECK(found_peak);
+
+    // Determinism: same seed, same climate field.
+    const WorldGenerator again{WorldGenParams{}};
+    CHECK(again.climate_at(37, -91) == gen.climate_at(37, -91));
+}
