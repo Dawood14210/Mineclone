@@ -144,6 +144,7 @@ bool MobManager::spawn_at(const World& world, engine::Vec3 feet,
     }
     Mob mob;
     mob.kind = kind;
+    mob.health = kind == MobKind::Zombie ? kZombieHealth : kMobMaxHealth;
     mob.feet = feet;
     mob.yaw_degrees = uniform(-180.0f, 180.0f);
     mob.heading_degrees = mob.yaw_degrees;
@@ -153,13 +154,27 @@ bool MobManager::spawn_at(const World& world, engine::Vec3 feet,
 }
 
 void MobManager::try_spawn(const World& world,
-                           const engine::Vec3& player_feet) {
-    if (mobs_.size() >= kTargetPopulation) {
+                           const engine::Vec3& player_feet, float daylight) {
+    const bool night = daylight < 0.25f;
+    const auto zombie_count = [this]() {
+        std::size_t count = 0;
+        for (const Mob& mob : mobs_) {
+            if (mob.kind == MobKind::Zombie) {
+                ++count;
+            }
+        }
+        return count;
+    };
+    if (!night && mobs_.size() >= kTargetPopulation) {
+        return;
+    }
+    if (night && zombie_count() >= kMaxZombies) {
         return;
     }
     int spawned = 0;
     for (int attempt = 0; attempt < 14 && spawned < 2 &&
-                            mobs_.size() < kTargetPopulation;
+                            (night ? zombie_count() < kMaxZombies
+                                   : mobs_.size() < kTargetPopulation);
          ++attempt) {
         const float angle = uniform(0.0f, 2.0f * kPi);
         const float dist = uniform(kSpawnMinDistance, kSpawnMaxDistance);
@@ -186,7 +201,8 @@ void MobManager::try_spawn(const World& world,
             continue;
         }
         const MobKind kind =
-            next_float() < 0.5f ? MobKind::Pig : MobKind::Sheep;
+            night ? MobKind::Zombie
+                  : (next_float() < 0.5f ? MobKind::Pig : MobKind::Sheep);
         if (spawn_at(world,
                      engine::Vec3{static_cast<float>(bx) + 0.5f,
                                   static_cast<float>(ground_y + 1),
@@ -198,14 +214,33 @@ void MobManager::try_spawn(const World& world,
 }
 
 void MobManager::step_mob(Mob& mob, float dt, const World& world,
-                          const engine::Vec3& player_feet) {
+                          const engine::Vec3& player_feet, float daylight) {
     mob.wander_timer -= dt;
     mob.flee_timer -= dt;
     mob.hurt_flash -= dt;
 
     float speed = 0.0f;
     float turn_rate = 90.0f;  // degrees/s
-    if (mob.flee_timer > 0.0f) {
+    // Zombies: burn in daylight, relentlessly chase in range (they do
+    // not flee when hit — punching one just earns its attention).
+    const engine::Vec3 to_player = player_feet - mob.feet;
+    const float horiz2 = to_player.x * to_player.x + to_player.z * to_player.z;
+    bool chasing = false;
+    if (mob.kind == MobKind::Zombie) {
+        if (daylight > 0.35f) {
+            mob.health -= 2.0f * dt;
+        }
+        if (horiz2 < kChaseRange * kChaseRange) {
+            mob.heading_degrees =
+                std::atan2(to_player.x, -to_player.z) * (180.0f / kPi);
+            speed = kChaseSpeed;
+            turn_rate = 200.0f;
+            chasing = true;
+        }
+    }
+    if (chasing) {
+        // Heading/speed set above.
+    } else if (mob.flee_timer > 0.0f && mob.kind != MobKind::Zombie) {
         const engine::Vec3 away = mob.feet - player_feet;
         mob.heading_degrees =
             std::atan2(away.x, -away.z) * (180.0f / kPi);
@@ -330,7 +365,7 @@ void MobManager::step_mob(Mob& mob, float dt, const World& world,
 }
 
 void MobManager::update(float dt, const World& world,
-                        const engine::Vec3& player_feet) {
+                        const engine::Vec3& player_feet, float daylight) {
     if (dt <= 0.0f) {
         return;
     }
@@ -346,7 +381,7 @@ void MobManager::update(float dt, const World& world,
     spawn_timer_ -= dt;
     if (spawn_timer_ <= 0.0f) {
         spawn_timer_ = kSpawnIntervalSeconds;
-        try_spawn(world, player_feet);
+        try_spawn(world, player_feet, daylight);
     }
 
     const int steps =
@@ -354,9 +389,12 @@ void MobManager::update(float dt, const World& world,
     const float h = dt / static_cast<float>(steps);
     for (int i = 0; i < steps; ++i) {
         for (Mob& mob : mobs_) {
-            step_mob(mob, h, world, player_feet);
+            step_mob(mob, h, world, player_feet, daylight);
         }
     }
+    // Sweep anything that died without going through damage_mob
+    // (zombies burning off at dawn).
+    std::erase_if(mobs_, [](const Mob& mob) { return mob.health <= 0.0f; });
 }
 
 int MobManager::raycast_mob(const engine::Vec3& origin,

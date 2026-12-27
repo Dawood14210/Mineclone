@@ -963,12 +963,16 @@ void draw_mobs(const std::vector<cubestead::game::Mob>& mobs,
     };
     for (const cubestead::game::Mob& mob : mobs) {
         const bool pig = mob.kind == cubestead::game::MobKind::Pig;
+        const bool zombie = mob.kind == cubestead::game::MobKind::Zombie;
         Color body = pig ? Color{238, 165, 175, 255}
-                         : Color{238, 238, 235, 255};
+                    : zombie ? Color{96, 138, 74, 255}
+                             : Color{238, 238, 235, 255};
         Color head = pig ? Color{243, 178, 188, 255}
-                         : Color{112, 100, 95, 255};
+                    : zombie ? Color{112, 154, 86, 255}
+                             : Color{112, 100, 95, 255};
         const Color legs = pig ? Color{214, 140, 152, 255}
-                               : Color{92, 82, 76, 255};
+                        : zombie ? Color{72, 106, 58, 255}
+                                 : Color{92, 82, 76, 255};
         if (mob.hurt_flash > 0.0f) {  // hit feedback: flash red
             const Color hurt{255, 70, 60, 255};
             body = blend(body, hurt, 0.55f);
@@ -988,6 +992,13 @@ void draw_mobs(const std::vector<cubestead::game::Mob>& mobs,
             draw_mob_box(feet + fwd * 0.90f + Vec3{0.0f, 0.52f, 0.0f},
                          Vec3{0.17f, 0.13f, 0.07f}, yaw,
                          Color{205, 118, 132, 255}, tint);
+        }
+        if (zombie) {  // arms held out front, as is traditional
+            for (float side_sign : {-1.0f, 1.0f}) {
+                draw_mob_box(feet + right * (side_sign * 0.40f) +
+                                 fwd * 0.58f + Vec3{0.0f, 0.66f, 0.0f},
+                             Vec3{0.09f, 0.09f, 0.34f}, yaw, head, tint);
+            }
         }
         // Legs: front-left/back-right swing opposite front-right/back-left.
         for (int leg = 0; leg < 4; ++leg) {
@@ -1127,6 +1138,7 @@ int main() {
     float physics_accumulator = 0.0f;
     int last_crack_stage = -1;  // mining tick-sound edge (P2 extra)
     float mob_attack_cooldown = 0.0f;  // punch rate limit (P2 extra)
+    float mob_hurt_cooldown = 0.0f;    // creature hits on us (P2 extra)
     Vec3 last_feet{};           // for footstep distance tracking
     float step_distance = 0.0f;
     bool inventory_open = false;  // E-key inventory overlay (P2)
@@ -1154,6 +1166,8 @@ int main() {
         feedback_text =
             session->player.death_cause() == Player::DeathCause::Fall
                 ? "You took a nasty fall - back on your feet."
+            : session->player.death_cause() == Player::DeathCause::Mob
+                ? "The creature got you - back on your feet."
                 : "You drowned - back on dry land.";
     };
 
@@ -1334,7 +1348,35 @@ int main() {
                     delta * cubestead::game::kCloudDriftCellsPerSecond;
                 session->particles.update(delta);
                 session->mobs.update(delta, session->streamer.world(),
-                                     session->player.position());
+                                     session->player.position(),
+                                     session->day_cycle.daylight());
+                {
+                    // Hostile contact (P2 extra): a zombie touching the
+                    // player bites, on a cooldown so it is not a bleed.
+                    mob_hurt_cooldown =
+                        std::max(0.0f, mob_hurt_cooldown - delta);
+                    if (mob_hurt_cooldown <= 0.0f) {
+                        const Vec3 pf = session->player.position();
+                        for (const cubestead::game::Mob& mob :
+                             session->mobs.mobs()) {
+                            if (mob.kind != cubestead::game::MobKind::Zombie) {
+                                continue;
+                            }
+                            const float dx = mob.feet.x - pf.x;
+                            const float dz = mob.feet.z - pf.z;
+                            const bool overlaps_y =
+                                mob.feet.y < pf.y + Player::kHeight &&
+                                mob.feet.y + cubestead::game::kMobHeight >
+                                    pf.y;
+                            if (overlaps_y && dx * dx + dz * dz < 1.21f) {
+                                session->player.damage_from_mob(3.0f);
+                                mob_hurt_cooldown = 0.9f;
+                                sfx.play_land(0.55f);
+                                break;
+                            }
+                        }
+                    }
+                }
                 {
                     const Vec3 vm_vel = session->player.velocity();
                     session->viewmodel.update(
@@ -1414,6 +1456,10 @@ int main() {
                             if (mob_kind == cubestead::game::MobKind::Pig) {
                                 session->particles.spawn_coloured_burst(
                                     mob_centre, 238, 165, 175);
+                            } else if (mob_kind ==
+                                       cubestead::game::MobKind::Zombie) {
+                                session->particles.spawn_coloured_burst(
+                                    mob_centre, 96, 138, 74);
                             } else {
                                 session->particles.spawn_coloured_burst(
                                     mob_centre, 238, 238, 235);

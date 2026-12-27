@@ -19,7 +19,7 @@ namespace cubestead::game {
 
 class World;
 
-enum class MobKind { Pig, Sheep };
+enum class MobKind { Pig, Sheep, Zombie };
 
 inline constexpr float kMobHalfWidth = 0.45f;  // box is 0.9 wide
 inline constexpr float kMobHeight = 0.9f;
@@ -57,6 +57,10 @@ struct Mob {
 class MobManager {
 public:
     static constexpr float kWalkSpeed = 1.3f;       // blocks/s wandering
+    static constexpr float kChaseSpeed = 3.2f;      // zombies pursuing
+    static constexpr float kChaseRange = 24.0f;     // blocks
+    static constexpr float kZombieHealth = 20.0f;
+    static constexpr std::size_t kMaxZombies = 4;
     static constexpr float kFleeSpeed = 3.4f;       // after being hit
     static constexpr float kGravity = 30.0f;        // matches the player
     static constexpr float kJumpVelocity = 9.5f;    // step-up assist
@@ -87,9 +91,10 @@ public:
 
     // Advances the herd by dt (substepped internally at 60 Hz): wander
     // decisions, fleeing, physics, periodic spawns near the player, and
-    // despawns beyond kDespawnDistance.
+    // despawns beyond kDespawnDistance. `daylight` (1 = noon) gates the
+    // undead: zombies spawn only in deep night and burn off at dawn.
     void update(float dt, const World& world,
-                const engine::Vec3& player_feet);
+                const engine::Vec3& player_feet, float daylight = 1.0f);
 
     // Nearest mob whose box the ray (origin + t*direction, t within
     // [0, max_distance]) passes through, or -1. Direction need not be
@@ -106,9 +111,10 @@ public:
                     const engine::Vec3& knockback);
 
 private:
-    void try_spawn(const World& world, const engine::Vec3& player_feet);
+    void try_spawn(const World& world, const engine::Vec3& player_feet,
+                   float daylight);
     void step_mob(Mob& mob, float dt, const World& world,
-                  const engine::Vec3& player_feet);
+                  const engine::Vec3& player_feet, float daylight);
 
     [[nodiscard]] std::uint64_t next_u64() noexcept;
     [[nodiscard]] float next_float() noexcept;  // [0, 1)

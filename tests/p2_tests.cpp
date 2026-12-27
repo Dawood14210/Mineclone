@@ -1555,3 +1555,55 @@ TEST_CASE("Biomes: cold lands grow snow, hot lowlands desert (P2 biomes)") {
     const WorldGenerator again{WorldGenParams{}};
     CHECK(again.climate_at(37, -91) == gen.climate_at(37, -91));
 }
+
+TEST_CASE("Zombies chase at night, shrug off hits, and burn at dawn (P2 mobs)") {
+    World world = make_mob_world(false);
+    const Vec3 player{18.0f, 10.0f, 8.0f};
+
+    MobManager mobs(31);
+    REQUIRE(mobs.spawn_at(world, Vec3{8.0f, 10.0f, 8.0f}, MobKind::Zombie));
+    CHECK(mobs.mobs().front().health == MobManager::kZombieHealth);
+
+    // Night chase: closes on the player to the east.
+    for (int i = 0; i < 10; ++i) {
+        mobs.update(0.05f, world, player, /*daylight=*/0.1f);
+    }
+    CHECK(mobs.mobs().front().feet.x > 8.5f);
+    CHECK(mobs.mobs().front().health == MobManager::kZombieHealth);
+
+    // Tough: two punches do not kill a zombie (20 hp).
+    CHECK_FALSE(mobs.damage_mob(0, 6.0f, Vec3{2.0f, 0.0f, 0.0f}));
+    CHECK_FALSE(mobs.damage_mob(0, 6.0f, Vec3{2.0f, 0.0f, 0.0f}));
+    CHECK(mobs.mobs().front().health == 8.0f);
+
+    // Dawn burn: daylight removes it without any punches.
+    for (int i = 0; i < 60; ++i) {
+        mobs.update(0.1f, world, player, /*daylight=*/0.9f);
+    }
+    for (const Mob& mob : mobs.mobs()) {
+        CHECK(mob.kind != MobKind::Zombie);
+    }
+
+    // Night population: undead join after dark, capped.
+    MobManager night(41);
+    for (int i = 0; i < 200; ++i) {  // 20 s
+        night.update(0.1f, world, player, /*daylight=*/0.1f);
+    }
+    std::size_t zombies = 0;
+    for (const Mob& mob : night.mobs()) {
+        if (mob.kind == MobKind::Zombie) {
+            ++zombies;
+        }
+    }
+    CHECK(zombies >= 2);
+    CHECK(zombies <= MobManager::kMaxZombies);
+
+    // Lethal creature damage records the cause for the respawn message.
+    Player victim(Vec3{0.0f, 10.0f, 0.0f});
+    victim.damage_from_mob(5.0f);
+    CHECK(victim.health() == Player::kMaxHealth - 5.0f);
+    CHECK(victim.death_cause() == Player::DeathCause::None);
+    victim.damage_from_mob(100.0f);
+    CHECK(victim.dead());
+    CHECK(victim.death_cause() == Player::DeathCause::Mob);
+}

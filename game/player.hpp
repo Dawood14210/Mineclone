@@ -125,7 +125,7 @@ public:
     [[nodiscard]] float health() const noexcept { return health_; }
     [[nodiscard]] bool dead() const noexcept { return health_ <= 0.0f; }
 
-    enum class DeathCause { None, Drowning, Fall };
+    enum class DeathCause { None, Drowning, Fall, Mob };
     [[nodiscard]] DeathCause death_cause() const noexcept { return death_cause_; }
 
     // Settings FOV plus the eased sprint kick (what the camera should use).
@@ -134,6 +134,14 @@ public:
     // 0 when none) and clears it — for dust bursts/sounds in the app.
     float consume_landing_impact() noexcept;
     void damage(float amount) noexcept;
+    // Damage from a creature's attack; a lethal hit records the cause
+    // for the respawn message.
+    void damage_from_mob(float amount) noexcept {
+        damage(amount);
+        if (dead()) {
+            death_cause_ = DeathCause::Mob;
+        }
+    }
     // Teleports with full health/air (post-drowning respawn).
     void respawn_at(engine::Vec3 feet_position) noexcept;
 
