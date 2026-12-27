@@ -15,6 +15,7 @@
 #include "particles.hpp"
 #include "atlas.hpp"
 #include "mining.hpp"
+#include "mobs.hpp"
 #include "viewmodel.hpp"
 #include "weather.hpp"
 #include "chunk_snapshot.hpp"
@@ -1361,4 +1362,119 @@ TEST_CASE("Rain drop field is gated, bounded, and deterministic (P2 weather)") {
         }
     }
     CHECK(lowered > 0);
+}
+
+namespace {
+
+// Flat stone floor (top at kFloorTop) over a 5x5 chunk area, optionally
+// with a grass surface layer.
+World make_mob_world(bool grass_surface) {
+    World world{WorldGenerator{WorldGenParams{}}};
+    for (int cx = -2; cx <= 2; ++cx) {
+        for (int cz = -2; cz <= 2; ++cz) {
+            Chunk chunk(ChunkCoord{cx, cz});
+            chunk.fill(BlockType::Stone);
+            for (int y = kFloorTop; y < kChunkHeight; ++y) {
+                for (int z = 0; z < kChunkDepth; ++z) {
+                    for (int x = 0; x < kChunkWidth; ++x) {
+                        chunk.set(x, y, z, BlockType::Air);
+                    }
+                }
+            }
+            if (grass_surface) {
+                for (int z = 0; z < kChunkDepth; ++z) {
+                    for (int x = 0; x < kChunkWidth; ++x) {
+                        chunk.set(x, kFloorTop - 1, z, BlockType::Grass);
+                    }
+                }
+            }
+            world.insert_chunk(chunk);
+        }
+    }
+    return world;
+}
+
+}  // namespace
+
+TEST_CASE("Mobs land on the ground, wander, and despawn far away (P2 mobs)") {
+    World world = make_mob_world(false);
+    MobManager mobs(123);
+    const Vec3 player{8.0f, 10.0f, 8.0f};
+
+    {  // spawn_at snaps a mid-air point down onto the surface below
+        MobManager dropper(5);
+        REQUIRE(dropper.spawn_at(world, Vec3{8.0f, 16.0f, 8.0f},
+                                 MobKind::Pig));
+        CHECK(dropper.mobs().front().feet.y == 10.0f);
+    }
+    REQUIRE(world.set_block_world(12, 10, 8, BlockType::Stone));
+    CHECK_FALSE(mobs.spawn_at(world, Vec3{12.0f, 10.0f, 8.0f},
+                              MobKind::Pig));  // inside the wall block
+    REQUIRE(mobs.spawn_at(world, Vec3{8.0f, 16.0f, 8.0f}, MobKind::Pig));
+
+    for (int i = 0; i < 20; ++i) {  // 1 s: falls and lands, no auto-spawn yet
+        mobs.update(0.05f, world, player);
+    }
+    REQUIRE(mobs.alive_count() == 1);
+    const Vec3 settled = mobs.mobs().front().feet;
+    CHECK(mobs.mobs().front().on_ground);
+    CHECK(is_near(mobs.mobs().front().feet.y, 10.0f, 0.01f));
+
+    bool wandered = false;
+    for (int i = 0; i < 240 && !wandered; ++i) {  // up to 12 s
+        mobs.update(0.05f, world, player);
+        const Vec3 now = mobs.mobs().front().feet;
+        const float dx = now.x - settled.x;
+        const float dz = now.z - settled.z;
+        if (dx * dx + dz * dz > 4.0f) {
+            wandered = true;
+        }
+    }
+    CHECK(wandered);
+
+    mobs.update(0.05f, world, Vec3{500.0f, 10.0f, 8.0f});  // player left
+    CHECK(mobs.alive_count() == 0);
+}
+
+TEST_CASE("Mob raycast, damage, knockback, and death (P2 mobs)") {
+    World world = make_mob_world(false);
+    MobManager mobs(9);
+    const Vec3 player{5.0f, 10.0f, 8.0f};
+    REQUIRE(mobs.spawn_at(world, Vec3{10.0f, 10.0f, 8.0f}, MobKind::Pig));
+
+    const Vec3 eye{5.0f, 10.45f, 8.0f};
+    CHECK(mobs.raycast_mob(eye, Vec3{1.0f, 0.0f, 0.0f}, 6.0f) == 0);
+    CHECK(mobs.raycast_mob(eye, Vec3{0.0f, 1.0f, 0.0f}, 6.0f) == -1);
+    CHECK(mobs.raycast_mob(eye, Vec3{1.0f, 0.0f, 0.0f}, 3.0f) == -1);
+
+    CHECK_FALSE(mobs.damage_mob(0, 6.0f, Vec3{6.0f, 4.0f, 0.0f}));
+    REQUIRE(mobs.alive_count() == 1);
+    CHECK(mobs.mobs().front().health == 4.0f);
+    CHECK(mobs.mobs().front().flee_timer > 0.0f);
+    CHECK(mobs.mobs().front().hurt_flash > 0.0f);
+    CHECK_FALSE(mobs.damage_mob(7, 1.0f, Vec3{}));
+
+    const float start_x = mobs.mobs().front().feet.x;
+    for (int i = 0; i < 6; ++i) {  // knockback + flee carry it east
+        mobs.update(0.05f, world, player);
+    }
+    CHECK(mobs.mobs().front().feet.x > start_x + 0.5f);
+
+    CHECK(mobs.damage_mob(0, 6.0f, Vec3{}));  // lethal: removed
+    CHECK(mobs.alive_count() == 0);
+}
+
+TEST_CASE("Mob population tops up on the surface around the player (P2 mobs)") {
+    World world = make_mob_world(true);
+    MobManager mobs(77);
+    const Vec3 player{8.0f, 10.0f, 8.0f};
+    for (int i = 0; i < 300; ++i) {  // 30 s
+        mobs.update(0.1f, world, player);
+    }
+    CHECK(mobs.alive_count() >= 6);
+    CHECK(mobs.alive_count() <= MobManager::kTargetPopulation);
+    for (const Mob& mob : mobs.mobs()) {
+        CHECK(is_near(mob.feet.y, 10.0f, 0.6f));
+        CHECK(length_squared(mob.feet - player) < 70.0f * 70.0f);
+    }
 }
